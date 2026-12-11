@@ -1,0 +1,21 @@
+# Settings of the Switch build: sdmc:/switch/mw12/mw12.toml (next to mw12.nro). Same names as the PC
+# command-line options (--name=value). Paths are POSIX paths on the SD card ("/switch/..."): std::filesystem on
+# Horizon does not see "sdmc:" as a root and would join such a path to the current folder.
+game_data_root = "/switch/mw12/game_root"
+user_data_root = "/switch/mw12/user"
+cache_root = "/switch/mw12/cache"
+log_file = "/switch/mw12/mw12.log"
+log_level = "info"
+
+# The GPU plugin (linked into the NRO on the Switch); without it the game runs with no GPU at all.
+gpu_plugin = "xenos"
+gpu_backend = "native"
+# The game starts its render jobs through a memexport write: the readback must be synchronous (batched).
+readback_memexport_fast = false
+vsync = false
+
+# Hang hunting: flush the log after every line (a GPU hang can freeze the whole console and the last second of
+# the periodic flush is lost). Mesa shortcuts from mesa-switch are off by default (switch_mesa_env).
+# log_flush_every_line = true
+# io_trace_ops = 20000      # begin/end line per host file operation (hang hunting)
+# switch_heartbeat_s = 1    # heartbeat line every second (hang hunting)

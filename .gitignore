@@ -1,0 +1,47 @@
+﻿# Game data - never commit
+*.iso
+*.xex
+*.xbe
+*.xcp
+*.xex.dll
+*.bndl
+game-data/
+game_root/
+extracted/
+generated/
+!app/generated/
+app/generated/*
+!app/generated/rexglue.cmake
+
+# Build output
+build/
+out/
+*.o
+*.obj
+*.nro
+*.elf
+*.spv
+__pycache__/
+*.pyc
+
+# Binary game formats
+*.bin
+*.big
+*.xma
+*.bik
+
+# OS / IDE
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+
+# Game-derived shader overrides are generated into the work dir by tools/shaders/build_library.sh
+tools/shaders/overrides/
+
+# Claude Code personal settings
+.claude/settings.local.json
+
+# codegraph index (local SQLite, tools: .mcp.json)
+.codegraph/
+.claude/state/
