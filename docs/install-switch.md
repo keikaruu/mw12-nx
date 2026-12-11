@@ -5,8 +5,7 @@ Use an extracted copy of the Xbox 360 edition of **Need for Speed: Most Wanted
 XDVDFS extractor if you start from an ISO. Preserve the directory structure and
 put `DEFAULT.XEX`, `HAWAII.XEX.DLL` and `SHADERS.BNDL` directly in the extracted
 directory. The shader command checks the three SHA-256 fingerprints of the
-supported build before compiling. PC, PS3, Wii U and the 2005 editions use
-different files.
+supported build before compiling. The release includes an offline HTML checker for verifying the disc image before extraction.
 
 For example, with [xdvdfs](https://github.com/antangelo/xdvdfs):
 
@@ -114,7 +113,3 @@ switch/mw12/
 Open the homebrew menu in full-memory title takeover mode. If you use a
 forwarder, set the address space to 39 bits. Album applet mode has insufficient
 memory. Save data goes under `switch/mw12/user/`.
-
-The [Most Wanted 2005 port](https://github.com/StevensND/nfsmw-nx) uses a similar
-SD directory structure and a browser installer that compiles the shaders on the
-player's device. Its packages and installer target the 2005 game.
