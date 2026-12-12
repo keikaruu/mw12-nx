@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MW12 NX · Download Center</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1060px;padding:0 5% 50px;color:#f7f8ff;background:#0a0c11;font:16px/1.55 system-ui,sans-serif;--lime:#c0ff38}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}header,footer,section{padding:24px 0;border-bottom:1px solid #30343c}header strong{font:italic 1000 26px Arial;letter-spacing:-2px}b,a,small{color:var(--lime)}a{text-decoration:none}a:hover{text-decoration:underline}small{font:700 12px monospace;letter-spacing:2px;text-transform:uppercase}main{padding:50px 0 32px;position:relative;isolation:isolate}svg{position:absolute;right:0;top:7%;width:46%;z-index:-1}h1{font-size:clamp(38px,6vw,64px);letter-spacing:-.06em;line-height:1;margin:20px 0}p,footer,#history{color:#adb6c5}main p{max-width:50%;margin:20px 0 30px}#download{background:var(--lime);color:#0a0c11;display:inline-flex;align-items:center;gap:42px;font:bold 17px Arial;letter-spacing:1px;border-radius:6px;padding:19px 26px}#download:hover{background:#dbff88;text-decoration:none}#meta{margin-top:14px;font:14px monospace;color:#d4d8df}article{background:#15181f;padding:22px;border:1px solid #30343c;border-radius:12px}code{overflow-wrap:anywhere;color:#d7deea;font-size:14px}button{background:#292e37;color:white;padding:8px 14px;border:0;border-radius:5px;cursor:pointer}h2{font-size:21px;margin:0 0 12px}footer{font-size:14px;border:none}li{margin:8px 0;color:#d4d8df}li::marker{color:var(--lime)}@media(max-width:760px){svg{position:static;width:75%;display:block;margin:0 auto 24px}main{padding-top:20px}main p{max-width:none}header{font-size:14px}}
+</style>
+<header><strong>MW<b>12</b> NX</strong><a href="#archive">Previous versions</a><a href="https://github.com/keikaruu/mw12-nx">GitHub ↗</a></header>
+<main>
+<svg viewBox="0 0 420 300" role="img" aria-label="MW12 racing emblem">
+<defs><radialGradient id="glow"><stop stop-color="#baff36" stop-opacity=".2"/><stop offset="1" stop-color="#baff36" stop-opacity="0"/></radialGradient></defs>
+<circle cx="228" cy="150" r="150" fill="url(#glow)"/><g fill="none" stroke="#343d3a"><circle cx="228" cy="150" r="122"/><circle cx="228" cy="150" r="110" stroke-width="10" stroke-dasharray="2 7.6"/><path stroke="#c0ff38" stroke-width="10" d="M228 40a110 110 0 0 1 109 96"/><path d="M0 191H390M54 109H420M15 197H162M285 103H410"/></g>
+<g transform="translate(71 116) skewX(-17)" fill="none" stroke="white" stroke-width="16" stroke-linejoin="bevel"><path d="M0 68V0L33 48 66 0V68M91 0V68L124 20 157 68V0"/><path stroke="#c0ff38" d="M179 15L201 0V68M226 9H284V34H231V60H295"/></g></svg>
+<small>MW12 NX / Nintendo Switch</small><h1>Download Center</h1>
+<p>Build a Switch SD card from your own Xbox 360 ISO of Need for Speed: Most Wanted (2012). The offline installer extracts game files and compiles shaders locally.</p>
+<a id="download" href="https://github.com/keikaruu/mw12-nx/releases/download/v0.1.0/mw12-installer.html">DOWNLOAD <span>↓</span></a>
+<div id="meta" aria-live="polite">v0.1.0 · Pre-release · 55.77 MB · HTML</div></main>
+<article><div class="row"><small>SHA-256</small><button id="copy">Copy hash</button></div><code id="hash">5daed2808437e6add8bd5c93e0cc67453268f47a3d279d8032c673854c99dbc3</code></article>
+<section><h2>Getting started</h2><p>Recommended setup · Windows 10 or 11 (64-bit) with current Microsoft Edge or Google Chrome.</p>
+<ol><li>Open <strong>mw12-installer.html</strong> in your browser and select your ISO.</li><li>Write directly to your SD card or extract the generated ZIP to its root.</li><li>Launch MW12 NX from the Homebrew Menu in title takeover mode.</li></ol></section>
+<section id="archive"><div class="row"><h2>Previous versions</h2><a href="https://github.com/keikaruu/mw12-nx/releases">All releases ↗</a></div><div id="history">Check GitHub for earlier builds.</div></section>
+<footer>Unofficial fan project · Game data is not included.<a href="https://github.com/keikaruu/mw12-nx/issues">Report an issue ↗</a></footer>
+<script>
+const el=id=>document.getElementById(id);
+el('copy').onclick=async function(){
+  try {await navigator.clipboard.writeText(el('hash').textContent);this.textContent='Copied'}
+  catch {this.textContent='Select the hash manually'}
+};
+async function refresh(){
+  const res=await fetch('https://api.github.com/repos/keikaruu/mw12-nx/releases?per_page=100',{signal:AbortSignal.timeout(10000)});
+  if(!res.ok) throw Error();
+  const versions=(await res.json()).filter(r=>!r.draft).sort((a,b)=>Date.parse(b.published_at)-Date.parse(a.published_at));
+  const asset=r=>r.assets.find(a=>a.name==='mw12-installer.html' && a.state==='uploaded');
+  const latest=versions.find(asset);
+  if(!latest) throw Error();
+  const file=asset(latest);
+  const label=r=>r.tag_name+(r.prerelease?' · Pre-release':'');
+  el('download').href=file.browser_download_url;
+  el('meta').textContent=label(latest)+' · '+(file.size/1e6).toFixed(2)+' MB · HTML';
+  const digest=/^sha256:([a-f0-9]{64})$/i.exec(file.digest);
+  el('hash').textContent=digest?digest[1]:'Checksum unavailable for this release';
+  el('copy').hidden=!digest;
+  el('copy').textContent='Copy hash';
+  const older=versions.slice(versions.indexOf(latest)+1);
+  el('history').textContent=older.length?'':'No earlier releases yet.';
+  for(const r of older){
+    const link=document.createElement('a');
+    link.href=r.html_url;
+    link.textContent=label(r)+' · '+r.published_at.slice(0,10)+' ↗';
+    el('history').append(link,document.createElement('br'));
+  }
+}
+refresh().catch(()=>el('meta').append(' · Fallback build — check GitHub for updates'));
+</script></html>
