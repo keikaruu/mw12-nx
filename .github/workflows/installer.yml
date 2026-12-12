@@ -1,0 +1,87 @@
+name: MW12 web installer
+on:
+  workflow_dispatch:
+  release:
+    types: [published, edited]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/installer.yml']
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency: mw12-pages
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: github-pages
+    steps:
+      - name: Prepare the latest published installer
+        shell: python
+        run: |
+          import base64, gzip, hashlib, html, json, re, urllib.request
+          from pathlib import Path
+          def get(url):
+              with urllib.request.urlopen(url, timeout=90) as response:
+                  return response.read()
+          releases = json.loads(get('https://api.github.com/repos/keikaruu/mw12-nx/releases?per_page=100'))
+          tag, asset = next((r['tag_name'], a) for r in sorted(releases, key=lambda x:x['published_at'], reverse=True)
+                            for a in r['assets'] if a['name']=='mw12-installer.html' and a['state']=='uploaded')
+          data = get(asset['browser_download_url'])
+          assert 'sha256:'+hashlib.sha256(data).hexdigest()==asset['digest']
+          page = data.decode('utf8')
+          out = Path('site')
+          out.mkdir()
+          hashes = {}
+          def split(match):
+              name, encoded = match.groups()
+              raw = base64.b64decode(encoded, validate=True)
+              payload = raw if name=='nro' else gzip.compress(raw, compresslevel=6, mtime=0)
+              key = hashlib.sha256(payload).hexdigest()
+              hashes[name] = key
+              (out/(key+'.bin')).write_bytes(payload)
+              return ''
+          page = re.sub(r'<script id="asset-([\w-]+)" type="application/octet-stream">([^<]+)</script>', split, page)
+          assert {'nro','dxc-wasm','toml'} <= hashes.keys()
+          def change(old, new):
+              global page
+              assert page.count(old)==1, old
+              page = page.replace(old,new)
+          change("connect-src 'none'", "connect-src 'self'")
+          change('function assetBytes(name) {', '''
+          const bundled = new Map();
+          async function loadTools(){
+            report('Loading installer files and shader compiler… Your ISO stays on this device.');
+            await Promise.all(Object.entries('''+json.dumps(hashes)+''').map(async ([name,key])=>{
+              if(bundled.has(name)) return;
+              const response=await fetch('./'+key+'.bin');
+              if(!response.ok) throw Error('Cannot load '+name+'. Refresh the page and retry.');
+              const bytes=await response.arrayBuffer();
+              const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+              if(Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('')!==key) throw Error('Invalid download: '+name);
+              const raw=name==='nro'?bytes:await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+              bundled.set(name,new Uint8Array(raw));
+            }));
+          }
+          function assetBytes(name) {
+            if(bundled.has(name)) return bundled.get(name);''')
+          change('const files = await buildFiles();','await loadTools(); const files = await buildFiles();')
+          change('</style>', '''
+          :root{background:#0b0b10;color:#faf8fa;accent-color:#ff3048}
+          body{background:radial-gradient(ellipse at 75% 0%,#490c19,transparent 58%);min-height:100vh;box-sizing:border-box;padding-top:4vh}
+          .brand{font:italic 1000 32px Arial;letter-spacing:-2px;color:white;margin:0}
+          .brand b,a,summary{color:#ff5265}small{font:600 13px monospace;letter-spacing:1px;color:#ff98a4}
+          h1{letter-spacing:-.055em}p{color:#cbc8d1}section{background:#18181f;border:1px solid #433139;border-top:3px solid #ff3048;padding:clamp(16px,4vw,32px);box-shadow:0 20px 60px #0005;margin:24px 0}
+          input{display:block;width:100%;padding:14px;box-sizing:border-box;border:1px dashed #99505b;border-radius:8px;background:#100e13}
+          input::file-selector-button,button{cursor:pointer;background:#d91430;border:none;color:white;border-radius:6px;padding:13px 20px;font:bold 16px system-ui;margin-right:10px}
+          input::file-selector-button:hover,button:enabled:hover{background:#f32140}button:disabled{background:#303038;color:#aaa9b1;cursor:default}summary{cursor:pointer}pre,li{overflow-wrap:anywhere}
+          </style>''')
+          change('<p class="brand">MW12 NX</p>', '<p class="brand">MW<b>12</b> NX &nbsp; <small>'+html.escape(tag)+'</small></p>')
+          change('Disc image</label>', 'Select your ISO or XISO</label>')
+          change('Choose a file to begin.', 'Your ISO stays on this device. Use Edge or Chrome for direct SD access.')
+          change('Release and source archive','Release notes and offline installer')
+          (out/'index.html').write_text(page)
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
