@@ -223,7 +223,7 @@ class CommandStream {
   // Executes one packet if it is complete; false leaves the cursor where it was.
   bool ExecutePacket(Cursor& cursor);
   void ExecuteDirectRun(Cursor& cursor);
-  bool ExecutePacketInner(Cursor& cursor);
+  bool ExecutePacketInner(Cursor& cursor, uint32_t header);
 
  public:
   // Ring time by packet kind (type 0, 1, 2, then type 3 by opcode): packets and sampled self time. One top-level

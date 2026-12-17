@@ -345,7 +345,7 @@ void CommandStream::ExecuteDirectRun(Cursor& cursor) {
   // Stop before the next timed packet, keeping its profile interval and ordinal.
   constexpr uint32_t kFixedHeaderMask = 0xC000FFFFu;
   uint32_t draws = 0;
-  while (cursor.Pending() && (packet_sample_counter_ + 1) % kPacketSampleEvery != 0 &&
+  while (cursor.Pending() && draws < 16 &&
          !stopping_.load(std::memory_order_relaxed)) {
     const uint32_t header = __builtin_bswap32(cursor.base[cursor.position]);
     if ((header & kFixedHeaderMask) != direct::IndexedHeader(1)) break;
@@ -370,7 +370,8 @@ void CommandStream::ExecuteDirectRun(Cursor& cursor) {
 }
 
 bool CommandStream::ExecutePacket(Cursor& cursor) {
-  const uint32_t header = cursor.Pending() ? __builtin_bswap32(cursor.base[cursor.position]) : 0;
+  if (!cursor.Pending()) return false;
+  const uint32_t header = __builtin_bswap32(cursor.base[cursor.position]);
 #if defined(__SWITCH__)
   if (ib_shape.active) {
     ib_shape.packet_offset = cursor.position * sizeof(uint32_t);
@@ -380,10 +381,9 @@ bool CommandStream::ExecutePacket(Cursor& cursor) {
   }
 #endif
   const uint32_t kind = header >> 30 == 3 ? 3 + ((header >> 8) & 0x7F) : header >> 30;
-  ++packet_profile_.count[kind];
+  // No packet profiling in the quiet build.
   // Top-level packets are sampled; a sampled one times everything under it (its indirect buffers' packets).
-  const bool top = !packet_sampling_;
-  if (top && ++packet_sample_counter_ % kPacketSampleEvery != 0) {
+  if (true) {
     if (kind == 2 && ib_fast_type2_ && indirect_depth_) {
       cursor.Skip(1);
       ++stats_.packets;
@@ -400,25 +400,12 @@ bool CommandStream::ExecutePacket(Cursor& cursor) {
         return true;
       }
     }
-    return ExecutePacketInner(cursor);
+    return ExecutePacketInner(cursor, header);
   }
-  packet_sampling_ = true;
-  const uint64_t outer_children = packet_child_ticks_;
-  packet_child_ticks_ = 0;
-  const uint64_t start = PacketTicks();
-  const bool done = ExecutePacketInner(cursor);
-  const uint64_t elapsed = PacketTicks() - start;
-  packet_profile_.ticks[kind] += elapsed > packet_child_ticks_ ? elapsed - packet_child_ticks_ : 0;
-  packet_child_ticks_ = outer_children + elapsed;
-  if (top) {
-    packet_sampling_ = false;
-    packet_child_ticks_ = 0;
-  }
-  return done;
+  return false;
 }
 
-bool CommandStream::ExecutePacketInner(Cursor& cursor) {
-  const uint32_t header = __builtin_bswap32(cursor.base[cursor.position]);
+bool CommandStream::ExecutePacketInner(Cursor& cursor, uint32_t header) {
   uint32_t payload;
   switch (header >> 30) {
     case 0:

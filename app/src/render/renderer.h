@@ -289,6 +289,7 @@ class Renderer : private DrawInputsHost, private TextureBindings::Host, private 
   void FrontWaitDone(uint64_t seq) override;
   // Ring thread: waits until the record thread has done everything queued, the GPU too, and applied the results.
   void FrontSync() override;
+  void FrontSyncImpl(bool light);
   // Record thread: one record.
   void BackPacket(const PacketHeader& packet, const uint32_t* registers);
   void BackDrawPacket(const Regs& regs, const DrawPacket& packet);
@@ -405,6 +406,8 @@ class Renderer : private DrawInputsHost, private TextureBindings::Host, private 
     uint32_t shared_copy[116 * 4] = {};  // kSharedUint4Count (renderer.cpp checks)
     SharedInputs inputs{};
     bool inputs_valid = false;
+    uint32_t uploaded_slots = 0;
+    bool compact = false;
     uint64_t texture_payload_hits = 0, texture_payload_verified = 0, texture_payload_mismatches = 0;
   } shared_;
   // Graphics state set in the command buffer being recorded (submission: which one).
@@ -580,7 +583,8 @@ class Renderer : private DrawInputsHost, private TextureBindings::Host, private 
     bool draw_log = false, shadow_gather = true, verify_bindings = false, texture_post_spec = true,
          nir_memexport = true, skip_gpu_draws = false, depth_clear_attachments = true, barrier_tracking = true,
          barrier_narrow = true, depth_handover = true, setup_cache = false, setup_verify = false;
-    int32_t submit_draws = 0;
+    bool compact_shared = false;
+    int32_t submit_draws = 0, texture_payload_mode = 0;
     std::string skip_ps;
   } lean_cvars_;
   void LatchFrameCvars();

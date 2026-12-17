@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../regs.h"
+#include "../flight.h"
 
 #include <rex/cvar.h>
 
@@ -986,7 +987,10 @@ void Commands::Draw(uint32_t vertex_count, uint32_t first_vertex) {
 
 void Commands::BindGraphicsPipeline(const Pipeline* p) {
   dk_.Note("BindGraphicsPipeline");
-  const bool baked = REXCVAR_GET(mw12_dk_baked_pipeline);
+  bool baked = REXCVAR_GET(mw12_dk_baked_pipeline);
+#if defined(MW12_DEKO3D)
+  baked = flight::TestSetting(baked, flight::TestProfile::BakedPipeline);
+#endif
   if (baked && !p->fixed_capture_attempted) {
     p->fixed_capture_attempted = true;
     DkCmdBufMaker maker;

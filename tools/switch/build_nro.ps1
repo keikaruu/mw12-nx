@@ -70,6 +70,10 @@ $linkFlags = switch ($Pgo) {
     default { "" }
 }
 if ($Order) { $linkFlags = "$linkFlags -Wl,--section-ordering-file,$($Order -replace '\\', '/')" }
+# Run after host codegen. Re-running on already prepared modules is safe.
+& python "$root/tools/switch/prepare_vectors.py"
+if ($LASTEXITCODE -ne 0) { throw "Switch vector preparation failed" }
+
 $env:PATH = "E:\Tools\CMake\bin;E:\Tools\Ninja;$env:PATH"
 $env:DEVKITPRO = $DevkitPro
 New-Item -ItemType Directory -Force $out | Out-Null

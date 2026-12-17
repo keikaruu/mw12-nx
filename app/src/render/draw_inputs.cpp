@@ -12,6 +12,7 @@
 #include <rex/system/xmemory.h>
 
 #include "texture_cache.h"
+#include "flight.h"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -35,6 +36,10 @@ REXCVAR_DEFINE_BOOL(mw12_kept_check_cache, true, "MW12",
 REXCVAR_DEFINE_INT32(mw12_kept_check_diag, 0, "MW12",
                      "Diagnostics, bits: 1 = log kept data check counts and time per frame, 2 = also run the page "
                      "checks on every use served by the counter and count disagreements");
+REXCVAR_DEFINE_BOOL(mw12_constant_gaps, false, "MW12", "Skip unused static constant gaps");
+REXCVAR_DEFINE_BOOL(mw12_tile_light_cache, false, "MW12", "Reuse exact light tile constants in the current stream block");
+REXCVAR_DEFINE_BOOL(mw12_light_constants, false, "MW12",
+                    "Copy only the point light records addressed by the current i16 loop");
 REXCVAR_DEFINE_BOOL(mw12_constant_ranges, true, "MW12",
                     "MW12 renderer: copy only the float constants each shader reads (its microcode's constant "
                     "operands) instead of all 256 of each stage");
@@ -477,7 +482,10 @@ bool DrawInputs::PreparedGeometry::Matches(const DrawPacket& p) const {
 
 bool DrawInputs::Vertices(const Regs& regs, const CommandStream::Draw& draw, const LoadedShader& layout,
                           DrawPacket& p) {
-  const int32_t mode = REXCVAR_GET(mw12_prepared_geometry);
+  int32_t mode = REXCVAR_GET(mw12_prepared_geometry);
+#if defined(MW12_DEKO3D)
+  mode = flight::TestSetting(mode, flight::TestProfile::Geometry, 2);
+#endif
   // Quads read their indices afresh. Pending GPU writes must take the ordinary overlap/sync path.
   // Binding verification also keeps its original guest-byte comparisons on every draw.
   if (!mode || p.prim == 13 || !gpu_writes_.empty() || REXCVAR_GET(mw12_verify_bindings) ||
@@ -504,12 +512,29 @@ bool DrawInputs::Vertices(const Regs& regs, const CommandStream::Draw& draw, con
     key[10 + b * 4] = layout.binding_reach[b];
   }
   const uint32_t words = 7 + layout.binding_count * 4;
-  uint64_t hash = 0xCBF29CE484222325ull;
-  for (uint32_t i = 0; i < words; ++i) hash = (hash ^ key[i]) * 0x100000001B3ull;
-  PreparedGeometry& kept = prepared_geometry_[(hash ^ (hash >> 32)) & (kPreparedGeometrySlots - 1)];
+  // Independent lanes for the fetch descriptors. The full key remains authoritative.
+  uint64_t x = uint64_t(key[0]) << 32 | key[1];
+  uint64_t y = uint64_t(key[2]) << 32 | key[3];
+  constexpr uint64_t mix = 0x9e3779b185ebca87ULL;
+  x = (x ^ key[4]) * mix;
+  y = (y ^ key[5]) * mix;
+  for (uint32_t j=7; j<words; j+=4) {
+    x = (x ^ (uint64_t(key[j]) << 32 | key[j+1])) * mix;
+    y = (y ^ (uint64_t(key[j+2]) << 32 | key[j+3])) * mix;
+  }
+  uint64_t hash = x ^ ((y << 23) | (y >> 41)) ^ key[6];
+  hash = (hash ^ (hash >> 31)) * mix;
+  static_assert(kPreparedGeometrySlots == 1024);
+  auto& primary = prepared_geometry_[hash >> 54];
+  auto& alt = prepared_geometry_[(hash >> 54) ^ 513u];
+  const auto valid = [&](const PreparedGeometry& e){return e.epoch==epoch && e.write_token==token;};
+  const auto match = [&](const PreparedGeometry& e){return valid(e) && e.key_words==words &&
+      std::memcmp(e.key,key,words*sizeof(uint32_t))==0;};
+  const bool hit = match(primary);
+  const bool second = !hit && match(alt);
+  PreparedGeometry& kept = (second || (!hit && valid(primary) && !valid(alt))) ? alt : primary;
   ++geometry_lookups_;
-  if (kept.epoch == epoch && kept.write_token == token && kept.key_words == words &&
-      std::memcmp(kept.key, key, words * sizeof(uint32_t)) == 0) {
+  if (hit || second) {
     ++geometry_hits_;
     // Re-stamp every referenced allocation for THIS draw, before constants can recycle a block.
     touched_stream_ |= kept.stream_mask;
@@ -737,6 +762,23 @@ bool DrawInputs::PrepareVertices(const Regs& regs, const CommandStream::Draw& dr
   return true;
 }
 
+// These two shaders use c[al], c[al+1], HDR at c208 and literals c249..251.
+// Keep the original GPU offsets. Unknown loop layouts take the full copy.
+static bool LightWindow(uint64_t id, uint32_t loop, uint32_t first, uint32_t end,
+                        uint32_t& start, uint32_t& count) {
+  if (id != 0x0101000811D0C555ull && id != 0x0101000848DE5DD7ull) return false;
+  start = (loop >> 8) & 255;
+  count = (loop & 255) * 2;
+  return first == 0 && end >= 252 && end <= 256 && count && start + count <= 208 &&
+         ((loop >> 16) & 255) == 2;
+}
+
+static void CopyLightWindow(uint8_t* dst, const uint32_t* src, uint32_t start, uint32_t count) {
+  std::memcpy(dst + start * 16, src + start * 4, count * 16);
+  std::memcpy(dst + 208 * 16, src + 208 * 4, 16);
+  std::memcpy(dst + 249 * 16, src + 249 * 4, 48);
+}
+
 bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const CommandStream::Draw& draw,
                            const ActiveShader& front_vs_,
                            const ActiveShader& front_ps_, bool nir_window, DrawPacket& p) {
@@ -746,6 +788,8 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
   // draw is used again while no constant register was written since and it holds this draw's window.
   const bool pixel = regs.Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kColorDepth;
   const bool ranges = REXCVAR_GET(mw12_constant_ranges);
+  uint64_t omit[2]{};
+  uint32_t lo[2]{},hi[2]{};
   uint32_t first[2] = {}, end[2] = {};
   for (uint32_t i = 0; i < 2; ++i) {
     const ShaderLibrary::Shader* shader = i ? (pixel ? front_ps_.shader : nullptr) : front_vs_.shader;
@@ -761,6 +805,11 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
       if (loaded && !loaded->code.empty()) {
         first[i] = std::min(first[i], loaded->code_constant_first);
         shader_end = std::max(shader_end, loaded->code_constant_end);
+        if(loaded->gap_end && loaded->gap_end<=draw.constant_extent[i] &&
+           REXCVAR_GET(mw12_constant_gaps) && !REXCVAR_GET(mw12_verify_bindings)){
+          lo[i]=loaded->gap_begin; hi[i]=loaded->gap_end;
+          omit[i]=loaded->static_skip & (UINT64_MAX >> (64-std::min(draw.constant_extent[i]/4,64u)));
+        }
       }
     }
 #endif
@@ -789,6 +838,11 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
       }
     }
   }
+  uint32_t light_start = 0, light_count = 0;
+  const uint32_t light_loop = regs.LoopConstants()[16];
+  const bool light = pixel && front_ps_.shader && ranges && nir_window &&
+      LightWindow(front_ps_.shader->resource_id, light_loop, first[1], end[1], light_start, light_count) &&
+      zero_register < 0 && reuse_mode!=2 && !REXCVAR_GET(mw12_verify_bindings) && REXCVAR_GET(mw12_light_constants);
   if (stream_blocks_.empty()) {
     gpu::Context::Upload block;
     if (!StreamAllocate(256, 256, block)) {
@@ -811,13 +865,19 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
         continue;
       }
       const bool bank_unchanged = constants_.writes[i] == draw.constant_writes[i];
-      const bool covers_range = same_block && constants_.first[i] <= first[i] && constants_.end[i] >= end[i];
+      const bool covers_range = same_block &&
+          (!(constants_.skipped[i] & ~omit[i] & CommandStream::AluMask(first[i],end[i]))) && constants_.first[i] <= first[i] && constants_.end[i] >= end[i] &&
+          (i == 0 || !constants_.sparse_light || (light && constants_.light_loop == light_loop));
       if (reuse_mode == 2 && direct_reuse && covers_range && !bank_unchanged &&
           constants_.original_values[i] && !(i == 1 && zero_register >= 0)) {
         ++constants_.range_candidates;
       }
-      const bool range_unchanged = direct_reuse && constants_.original_values[i] &&
-                                   !(constants_.dirty[i] & CommandStream::AluMask(first[i], end[i]));
+      bool range_unchanged = false;
+      if (!bank_unchanged && covers_range && direct_reuse && constants_.original_values[i]){
+        uint64_t required=CommandStream::AluMask(first[i],end[i]);
+        required &= ~omit[i];
+        range_unchanged = !(constants_.dirty[i] & required);
+      }
       if (covers_range && !(i == 1 && zero_register >= 0) && (bank_unchanged || range_unchanged)) {
         if (!bank_unchanged) ++constants_.range_hits;
         if (REXCVAR_GET(mw12_verify_bindings)) {
@@ -832,6 +892,22 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
         continue;
       }
       gpu::Context::Upload block;
+      TileLightCache::Entry* tile = nullptr;
+      if (i == 1 && light && REXCVAR_GET(mw12_tile_light_cache)) {
+        bool hit;
+        tile = tile_light_cache_.lookup(generation,light_loop,sources[i],light_start,light_count,hit);
+        if (hit) {
+          constants_.skipped[i]=0;
+          constants_.gap_lo[i]=constants_.gap_hi[i]=0;
+          constants_.sparse_light=true;
+          constants_.light_loop=light_loop;
+          constants_.offsets[i]=tile->offset;
+          constants_.first[i]=first[i]; constants_.end[i]=end[i];
+          constants_.writes[i]=draw.constant_writes[i];
+          constants_.dirty[i]=0; constants_.original_values[i]=true;
+          continue;
+        }
+      }
       if (!StreamAllocate((end[i] - first[i]) * 16, 256, block, first[i] * 16)) {
         return false;
       }
@@ -839,10 +915,47 @@ bool DrawInputs::Constants(CommandStream& stream, const Regs& regs, const Comman
         moved = true;  // a new stream block: what was kept is in the previous one
         break;
       }
-      std::memcpy(block.data + first[i] * 16, sources[i] + first[i] * 4, size_t(end[i] - first[i]) * 16);
+      if (i == 1) {
+        constants_.sparse_light = light;
+        constants_.light_loop = light_loop;
+      }
+      if (i == 1 && light) {
+        omit[i]=0;lo[i]=hi[i]=0;
+        CopyLightWindow(block.data, sources[i], light_start, light_count);
+        if(tile) tile_light_cache_.remember(*tile,generation,light_loop,sources[i],light_start,light_count,uint32_t(block.offset));
+      } else {
+        auto upload = [&](uint32_t begin,uint32_t limit){
+        // The stream is CPU-uncached. Never overlap tail stores or read back the destination.
+        auto* dst = block.data + begin * 16;
+        const auto* src = reinterpret_cast<const uint8_t*>(sources[i] + begin * 4);
+        size_t bytes = size_t(limit - begin) * 16;
+        while (bytes >= 128) {
+          __builtin_memcpy(dst, src, 64);
+          __builtin_memcpy(dst+64, src+64, 64);
+          dst+=128; src+=128; bytes-=128;
+        }
+        if (bytes & 64) { __builtin_memcpy(dst,src,64); dst+=64; src+=64; }
+        if (bytes & 32) { __builtin_memcpy(dst,src,32); dst+=32; src+=32; }
+        if (bytes & 16) __builtin_memcpy(dst,src,16);
+        };
+        if(omit[i]){
+          uint32_t pos=first[i];
+          for(uint64_t m=omit[i];m;){
+            unsigned j=__builtin_ctzll(m);
+            uint64_t tail=m>>j;
+            unsigned n=tail==UINT64_MAX?64:__builtin_ctzll(~tail);
+            upload(pos,j*4);pos=(j+n)*4;
+            m=pos>=256?0:m&(UINT64_MAX << (pos/4));
+          }
+          upload(pos,end[i]);
+        }
+        else upload(first[i],end[i]);
+      }
       if (i == 1 && zero_register >= int32_t(first[i]) && zero_register < int32_t(end[i])) {
         std::memset(block.data + zero_register * 16, 0, 16);
       }
+      constants_.skipped[i]=omit[i];
+      constants_.gap_lo[i]=lo[i]; constants_.gap_hi[i]=hi[i];
       constants_.offsets[i] = uint32_t(block.offset);
       constants_.first[i] = first[i];
       constants_.end[i] = end[i];

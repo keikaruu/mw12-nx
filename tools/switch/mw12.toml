@@ -1,21 +1,98 @@
-# Settings of the Switch build: sdmc:/switch/mw12/mw12.toml (next to mw12.nro). Same names as the PC
-# command-line options (--name=value). Paths are POSIX paths on the SD card ("/switch/..."): std::filesystem on
-# Horizon does not see "sdmc:" as a root and would join such a path to the current folder.
+# MW12 NX 0.2.0 | Nintendo Switch
+
 game_data_root = "/switch/mw12/game_root"
 user_data_root = "/switch/mw12/user"
 cache_root = "/switch/mw12/cache"
-log_file = "/switch/mw12/mw12.log"
-log_level = "info"
-
-# The GPU plugin (linked into the NRO on the Switch); without it the game runs with no GPU at all.
+input_vibracion = false
 gpu_plugin = "xenos"
 gpu_backend = "native"
-# The game starts its render jobs through a memexport write: the readback must be synchronous (batched).
 readback_memexport_fast = false
-vsync = false
+switch_mesa_env = "MW12_REAL_NET=1"
+mw12_renderer = true
+mw12_shader_library = "/switch/mw12/mw12_shaders.bin"
+mw12_async_pipelines = true
+present_hilo_propio = true
+present_esperar_adquisicion_en_cpu = true
+present_perfil_pintado = false
+mw12_nir_shaders = "all"
+audio_xma_en_trabajador = 0
+mw12_gpu_pass_profile = false
+mw12_depth_zcull = true
+mw12_hot_pages = true
+mw12_hot_snapshot = true
+mw12_shader_stats = 0
+vulkan_pipeline_executable_info = false
+mw12_deko3d_probe = false
+mw12_deko3d_sync_each = 0
+mw12_dump_swap = 0
+mw12_memexport_sync_windows = "1E8EC000"
+mw12_dump_memexport = 0
+mw12_memexport_sync = 1
+mw12_gpu_profile = 0
+mw12_deko3d_selftest = false
+mw12_anisotropy_max = 0
+mw12_early_writes = false
+mw12_dk_zcull = true
+mw12_dk_compression = 1
+mw12_tiles_never_far = "1E88A000"
+mw12_resolve_part_swap = true
+mw12_vs_unread_exports_off = true
+mw12_lazy_return = true
+mw12_depth_handover = true
+mw12_record_priority = 58
+vsync = true
+audio_xma_memo_entries = 131072
+mw12_skip_ps = ""
+mw12_record_thread = true
+mw12_gpu_profile_split = false
+mw12_gpu_profile_every = 0
+mw12_record_lean = true
+mw12_setup_cache = true
+mw12_hot = true
+mw12_probe_half_rate = false
+mw12_probe_period = 1
 
-# Hang hunting: flush the log after every line (a GPU hang can freeze the whole console and the last second of
-# the periodic flush is lost). Mesa shortcuts from mesa-switch are off by default (switch_mesa_env).
-# log_flush_every_line = true
-# io_trace_ops = 20000      # begin/end line per host file operation (hang hunting)
-# switch_heartbeat_s = 1    # heartbeat line every second (hang hunting)
+mw12_sim_30hz = false
+switch_debug_server = false
+mw12_bench = ""
+
+log_level = "off"
+log_async = false
+log_flush_interval = 0
+switch_heartbeat_s = 0
+switch_profiler = false
+mw12_flight = 0
+mw12_prepared_geometry = 1
+mw12_dk_baked_pipeline = true
+
+mw12_shared_texture_payload = 1
+mw12_bulk_fetch_marks = true
+mw12_fast_plain_register_ranges = true
+mw12_ib_fast_type2 = true
+
+mw12_light_constants = true
+
+mw12_light_fence = true
+
+mw12_rgba8_writeback = 1
+mw12_rgba16_writeback = 1
+mw12_d24_writeback = 1
+
+mw12_road_planar = 2
+
+mw12_compact_shared = true
+
+mw12_shader_worker_core3 = true
+
+mw12_tile_light_cache = true
+
+mw12_constant_gaps = true
+
+mw12_direct_constant_reuse = 1
+mw12_record_pipeline_template = 1
+mw12_direct_runs = true
+mw12_direct_group_fetch_slots = true
+mw12_direct_batch_queue = false
+mw12_texture_evict_frames = 300
+
+mw12_defer_shader_writes = true

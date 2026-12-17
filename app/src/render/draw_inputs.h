@@ -2,6 +2,7 @@
 // docs/single-decode-plan.md step 6). Vertex and index ranges (kept across frames while their pages are not written,
 // else copied into stream blocks), the shaders' float constant windows, the blocks' reuse once the GPU is done.
 #pragma once
+#include <cstring>
 
 #include <algorithm>
 #include <cstdint>
@@ -236,10 +237,42 @@ class DrawInputs {
     uint32_t writes[2] = {};
     uint64_t dirty[2] = {};
     bool original_values[2] = {};
+    uint32_t light_loop = 0;
+    uint64_t skipped[2]{};
+    uint32_t gap_lo[2]{},gap_hi[2]{};
+    bool sparse_light = false;
     uint64_t range_hits = 0;
     uint64_t range_candidates = 0;
     uint64_t range_mmio_blocked = 0;
   } constants_;
+  struct TileLightCache {
+    struct Entry {
+      uint64_t generation = UINT64_MAX;
+      uint32_t loop = 0, offset = 0;
+      uint32_t values[16*4], hdr[4], literals[12];
+    };
+    Entry entries[64]{};
+    Entry* lookup(uint64_t generation, uint32_t loop, const uint32_t* src,
+                  uint32_t start, uint32_t count, bool& hit) {
+      hit = false;
+      if (!count || count > 16 || start + count > 208) return nullptr;
+      const uint32_t* v = src + start*4;
+      uint32_t h = (v[0] ^ (v[1]*0x9e3779b1u) ^ v[2] ^ v[count*4-1] ^ loop);
+      Entry& e = entries[((h ^ (h>>16))*0x85ebca6bu)>>26];
+      hit = e.generation == generation && e.loop == loop &&
+          !std::memcmp(e.values,v,count*16) && !std::memcmp(e.hdr,src+208*4,16) &&
+          !std::memcmp(e.literals,src+249*4,48);
+      return &e;
+    }
+    void remember(Entry& e,uint64_t generation,uint32_t loop,const uint32_t* src,
+                  uint32_t start,uint32_t count,uint32_t offset) {
+      e.generation=generation; e.loop=loop; e.offset=offset;
+      std::memcpy(e.values,src+start*4,count*16);
+      std::memcpy(e.hdr,src+208*4,16);
+      std::memcpy(e.literals,src+249*4,48);
+    }
+  } tile_light_cache_;
+
 
 };
 

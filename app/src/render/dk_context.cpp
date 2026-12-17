@@ -409,23 +409,6 @@ DkCmdBuf DkContext::BeginFrame() {
   slot_ = uint32_t(submitted_ % kFrames);
   Frame& frame = frames_[slot_];
   WaitFrame(frame);
-  if (frame.number) {
-    // The GPU's time for this slot's last submission, and the gap before it.
-    const uint64_t* times = frame_times_ + slot_ * 4;
-    const uint64_t start = dkTimestampToNs(times[1]), end = dkTimestampToNs(times[3]);
-    if (rex::trace::Active()) {
-      rex::trace::detail::Record(rex::trace::kGpuTimes, 'B', uint32_t(frame.number), uint32_t(start));
-      rex::trace::detail::Record(rex::trace::kGpuTimes, 'E', uint32_t(frame.number), uint32_t(end));
-    }
-    if (end > start) {
-      gpu_busy_ns_ += end - start;
-      flight::g_gpu_busy_ns.fetch_add(end - start, std::memory_order_relaxed);  // MW12 (mw12_flight)
-      if (prev_end_ns_ && start > prev_end_ns_) {
-        gpu_frame_gap_ns_ += start - prev_end_ns_;
-      }
-      prev_end_ns_ = end;
-    }
-  }
   for (auto& fn : frame.destroy) {
     fn();
   }
@@ -438,7 +421,6 @@ DkCmdBuf DkContext::BeginFrame() {
   dkCmdBufClear(cmdbuf_);
   bound_index = 0;  // a new command buffer: nothing bound in it
   AddCommandMemory(this, cmdbuf_, kCommandBlockSize);
-  dkCmdBufReportCounter(cmdbuf_, DkCounter_Timestamp, frame_times_gpu_ + slot_ * 32);
   recording_ = true;
   return cmdbuf_;
 }
@@ -461,7 +443,6 @@ void DkContext::SubmitFrame() {
   // Everything done and written back to memory, then the end time and the number: a submission whose number the
   // CPU sees has its readbacks in memory.
   dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_L2Cache);
-  dkCmdBufReportCounter(cmdbuf_, DkCounter_Timestamp, frame_times_gpu_ + slot_ * 32 + 16);
   dkCmdBufSignalVariable(cmdbuf_, &counter_var_, DkVarOp_Set, uint32_t(number), DkPipelinePos_Bottom);
   {
     // Its tag, before the GPU can finish it.

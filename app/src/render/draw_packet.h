@@ -14,6 +14,12 @@ class Presenter;
 
 namespace mw12::render {
 
+struct LightTablePacket {
+  PacketHeader header;
+  uint32_t base, reserved;
+  alignas(8) uint8_t bytes[64 * 16];
+};
+
 enum PacketType : uint32_t {
   kPacketRegisters = 1,  // register writes: count, then (index, value) pairs
   kPacketConstants,      // the float, fetch and other constants (0x4000-0x48FF) for a draw that reads them all
@@ -24,6 +30,8 @@ enum PacketType : uint32_t {
   kPacketGuestWrite,
   kPacketIdle,  // the stream waits or the ring is drained (OnStreamIdle)
   kPacketSync,  // the ring thread waits until everything before is done on the GPU and applied
+  kPacketLightTable,
+  kPacketLightSync,
   kPacketDrawWithRegisters,  // DrawPacket followed by (index, value) pairs
 };
 // DrawPacket::flags

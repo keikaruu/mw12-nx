@@ -463,10 +463,8 @@ class GpuSystem final : public rex::system::IGraphicsSystem, public CommandStrea
     if (renderer_) {
       renderer_->OnSwap(presenter_.get(), frontbuffer, width, height);
       stream_->SetMergedTilePitch(renderer_->merged_tile_pitch());
-      BenchOnSwap(renderer_->heavy_frames(), renderer_->gpu_busy_ns());
     }
     ++frames_;
-    Report();
   }
 
   void OnInterrupt(uint32_t source, uint32_t cpu) override {
@@ -1285,11 +1283,20 @@ std::atomic<uint64_t> g_record_busy_ns{0};
 std::atomic<uint64_t> g_gpu_busy_ns{0};
 std::atomic<uint32_t> g_ring_handle{0};
 std::atomic<uint32_t> g_record_handle{0};
+#if defined(MW12_DEKO3D)
+std::atomic<TestProfile> g_test_profile{TestProfile::Config};
+#endif
 
 namespace {
 constexpr size_t kRows = 4096;
 constexpr uint32_t kFlagTrace = 2, kFlagDumpCopy = 4;
 std::atomic<int32_t> g_flag{0};
+#if defined(MW12_DEKO3D)
+std::atomic<bool> g_overlay_enabled{false};
+std::atomic<bool> g_overlay_dump{false};
+std::mutex g_overlay_mutex;
+OverlayStats g_overlay_stats;
+#endif
 
 struct Row {
   uint64_t ordinal;
@@ -1301,6 +1308,9 @@ struct Row {
   float ring_busy, ring_cpu, ring_swaps, record_busy, record_cpu, gpu_busy;
   float mixer, mixer_cpu, mixer_runs, worker_jobs, worker_job_runs;
   uint32_t flags;
+#if defined(MW12_DEKO3D)
+  int32_t test_profile;
+#endif
 };
 
 // Main thread only (mw12_flight_main_frame), but the dump buffer, which the writer thread takes under its mutex.
@@ -1358,16 +1368,24 @@ void WriteDump() {
     std::fprintf(f, "ordinal,t_ms,game_frame,game_cpu,main_own,main_own_cpu,main_preempt,main_limiter,"
                     "main_limiter_cpu,main_fence,main_fence_cpu,main_jobwait,main_jobwait_cpu,main_jobs,"
                     "main_jobs_in_wait,fences,jobwaits,main_job_runs,sim_periods,ring_busy,ring_cpu,ring_swaps,"
-                    "record_busy,record_cpu,gpu_busy,mixer,mixer_cpu,mixer_runs,worker_jobs,worker_job_runs,flags\n");
+                    "record_busy,record_cpu,gpu_busy,mixer,mixer_cpu,mixer_runs,worker_jobs,worker_job_runs,flags"
+#if defined(MW12_DEKO3D)
+                    ",test_profile"
+#endif
+                    "\n");
     for (const Row& r : rows) {
       std::fprintf(f,
                    "%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,"
-                   "%.3f,%.3f,%.0f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.3f,%.0f,%u\n",
+                   "%.3f,%.3f,%.0f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.3f,%.0f,%u",
                    (unsigned long long)r.ordinal, r.t_ms, r.game_frame, r.game_cpu, r.main_own, r.main_own_cpu,
                    r.main_preempt, r.main_limiter, r.main_limiter_cpu, r.main_fence, r.main_fence_cpu, r.main_jobwait,
                    r.main_jobwait_cpu, r.main_jobs, r.main_jobs_in_wait, r.fences, r.jobwaits, r.main_job_runs,
                    r.sim_periods, r.ring_busy, r.ring_cpu, r.ring_swaps, r.record_busy, r.record_cpu, r.gpu_busy,
                    r.mixer, r.mixer_cpu, r.mixer_runs, r.worker_jobs, r.worker_job_runs, r.flags);
+#if defined(MW12_DEKO3D)
+      std::fprintf(f, ",%d", r.test_profile);
+#endif
+      std::fputc('\n', f);
     }
     std::fclose(f);
     REXLOG_INFO("[mw12-flight] wrote {} frames to {}", rows.size(), path);
@@ -1391,7 +1409,11 @@ void MaybeDump() {
   }
   const bool periodic = g_on.load(std::memory_order_relaxed) && REXCVAR_GET(mw12_flight) >= 2 && g_filled &&
                         g_ordinal % 1024 == 0;
-  if (asked == g_dump_seen && !periodic) {
+  bool overlay_dump = false;
+#if defined(MW12_DEKO3D)
+  overlay_dump = g_overlay_dump.exchange(false, std::memory_order_relaxed) && g_filled;
+#endif
+  if (asked == g_dump_seen && !periodic && !overlay_dump) {
     return;
   }
   g_dump_seen = asked;
@@ -1461,45 +1483,63 @@ void AddRow(const Mw12FlightMain& m, const Marks& now) {
   r.mixer_runs = float(m.mixer_runs);
   r.worker_jobs = Ms(m.worker_jobs_ns);
   r.worker_job_runs = float(m.worker_jobs);
+#if defined(MW12_DEKO3D)
+  r.test_profile = int32_t(g_test_profile.load(std::memory_order_relaxed));
+  if (g_overlay_enabled.load(std::memory_order_relaxed)) {
+    std::unique_lock lock(g_overlay_mutex, std::try_to_lock);
+    if (lock.owns_lock() && g_overlay_enabled.load(std::memory_order_relaxed)) {
+      auto& stats = g_overlay_stats;
+      stats.frame_ms[stats.next] = r.game_frame;
+      stats.next = (stats.next + 1) % stats.frame_ms.size();
+      stats.count = std::min(stats.count + 1, stats.frame_ms.size());
+      stats.main_cpu = r.main_own_cpu;
+      stats.job_wait = r.main_jobwait;
+      stats.fence_wait = r.main_fence;
+      stats.limiter = r.main_limiter;
+      stats.ring_cpu = r.ring_cpu;
+      stats.record_cpu = r.record_cpu;
+      stats.gpu_busy = r.gpu_busy;
+      stats.mixer_cpu = r.mixer_cpu;
+      stats.sim_periods = r.sim_periods;
+    }
+  }
+#endif
   r.flags = g_pending_flags | (rex::trace::Active() ? kFlagTrace : 0u);
   g_pending_flags = 0;
   g_next = (g_next + 1) % kRows;
   g_filled = std::min(g_filled + 1, kRows);
 }
 }  // namespace
+#if defined(MW12_DEKO3D)
+void SetTestProfile(TestProfile profile) {
+  g_test_profile.store(profile, std::memory_order_relaxed);
+  REXLOG_INFO("[mw12-flight] test profile {}", int32_t(profile));
+}
+
+void DumpTestFlight() {
+  g_overlay_dump.store(true, std::memory_order_relaxed);
+}
+
+void SetOverlayEnabled(bool enabled) {
+  if (enabled) {
+    std::lock_guard lock(g_overlay_mutex);
+    g_overlay_stats = {};
+  }
+  g_overlay_enabled.store(enabled, std::memory_order_relaxed);
+  if (!enabled) g_overlay_dump.store(true, std::memory_order_relaxed);
+}
+
+bool ReadOverlay(OverlayStats& stats) {
+  std::unique_lock lock(g_overlay_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
+  stats = g_overlay_stats;
+  return true;
+}
+#endif
 }  // namespace mw12::render::flight
 
 extern "C" MW12_FLIGHT_EXPORT const std::atomic<int32_t>* mw12_flight_flag() {
   return &mw12::render::flight::g_flag;
 }
 
-extern "C" MW12_FLIGHT_EXPORT void mw12_flight_main_frame(const Mw12FlightMain* frame) {
-  using namespace mw12::render::flight;
-  ++g_ordinal;
-  const bool was_on = g_on.load(std::memory_order_relaxed);
-  const bool on = REXCVAR_GET(mw12_flight) > 0 && g_running.load(std::memory_order_relaxed) && frame &&
-                  frame->version == kMw12FlightVersion;
-  if (on) {
-    // Several svc reads (two thread CPU times): only while recording.
-    const Marks now = Now();
-    if (!was_on) {
-      if (g_ring.size() < kRows) {
-        g_ring.resize(kRows);  // once (~0.5 MB)
-      }
-      g_next = g_filled = 0;
-      g_t0 = std::chrono::steady_clock::now();
-      g_pending_flags = 0;
-      REXLOG_INFO("[mw12-flight] recording (old renderer; ring of {} frames)", kRows);
-    } else if (frame->valid) {  // was on: the marks are the previous frame's end
-      AddRow(*frame, now);
-    }
-    g_marks = now;
-  } else if (was_on) {
-    REXLOG_INFO("[mw12-flight] stopped ({} frames in the ring)", g_filled);
-  }
-  g_on.store(on, std::memory_order_relaxed);
-  g_flag.store(on ? 1 : 0, std::memory_order_relaxed);
-  if (g_running.load(std::memory_order_relaxed)) {
-    MaybeDump();  // also after recording stopped: the ring keeps its frames
-  }
-}
+extern "C" MW12_FLIGHT_EXPORT void mw12_flight_main_frame(const Mw12FlightMain* frame) {}

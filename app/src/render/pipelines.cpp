@@ -1,6 +1,7 @@
 // See pipelines.h. Moved from renderer.cpp (module split 1); the bodies are unchanged but for member names.
 #include "pipelines.h"
 
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -16,11 +17,21 @@
 #include "nir/deko_shader.h"
 #include "nir/xenos_nir.h"
 #endif
+#if defined(MW12_DEKO3D)
+#include "switch_host.h"
+#endif
 
 REXCVAR_DECLARE(std::string, cache_root);
+REXCVAR_DEFINE_INT32(mw12_road_planar, 0, "MW12", "Road planar reflections: 0 stock, 1 base LOD, 2 highlight guard, 3 diagnostic black");
+REXCVAR_DEFINE_BOOL(mw12_defer_shader_writes, false, "MW12", "Save new shader variants at clean shutdown");
 REXCVAR_DEFINE_BOOL(mw12_async_pipelines, false, "MW12",
                     "MW12 renderer: compile pipelines on a worker thread; draws that need one are left out until "
                     "it is ready (the console's NVK takes ~150 ms a pipeline)");
+#if defined(MW12_DEKO3D)
+REXCVAR_DEFINE_BOOL(mw12_shader_worker_core3, false, "MW12",
+                    "Switch startup: prefer core 3 for asynchronous shader compilation at system-safe priority, "
+                    "keeping its other cores available");
+#endif
 REXCVAR_DEFINE_BOOL(mw12_fetch_code_spec, true, "MW12",
                     "MW12 renderer: pipelines are specialised on their vertex shader's vertex fetch decode words "
                     "(constants 2-17), so the shaders' run-time fetch decode is compiled out (false: decoded at run time)");
@@ -90,10 +101,38 @@ std::filesystem::path DiskShaderPath() {
          "mw12_deko_shaders.bin";
 }
 
+bool AppendDiskBytes(FILE* file, const void* bytes, size_t size) {
+  return size == 0 || std::fwrite(bytes, 1, size, file) == size;
+}
+
 // Everything TranslateXenosToNir + CompileDekoShader depend on: the stage, the microcode, every NirShaderKey field
 // (one by one: the struct has padding). The translator's build is checked through the file header.
+static bool RoadPlanar(uint64_t id) { switch(id){
+case 0x01010008142d7b90ull: return true;
+case 0x01010008209a7a1full: return true;
+case 0x010100082250292full: return true;
+case 0x010100084843bc7full: return true;
+case 0x010100084cb464f8ull: return true;
+case 0x0101000861478c6bull: return true;
+case 0x0101000864c48decull: return true;
+case 0x01010008929c6753ull: return true;
+case 0x010100089ce20b15ull: return true;
+case 0x01010008ae16dc95ull: return true;
+case 0x01010008af2f79d5ull: return true;
+case 0x01010008b3856566ull: return true;
+case 0x01010008c370664dull: return true;
+case 0x01010008cc697691ull: return true;
+case 0x01010008cf3e3b1eull: return true;
+case 0x01010008dc2cdde6ull: return true;
+case 0x01010008ea2f1920ull: return true;
+case 0x01010008f03ae4afull: return true;
+default: return false;} }
 uint64_t DiskShaderKey(uint32_t stage, const std::vector<uint32_t>& code, const NirShaderKey& key) {
   uint64_t h = Fnv(&stage, sizeof(stage));
+  if (stage == 1 && key.road_planar) {
+    const uint32_t tag = 0x4B520100u | key.road_planar;
+    h = Fnv(&tag, sizeof(tag), h);
+  }
   h = Fnv(code.data(), code.size() * sizeof(uint32_t), h);
   h = Fnv(key.fetch_codes, sizeof(key.fetch_codes), h);
   h = Fnv(key.texture_conversions, sizeof(key.texture_conversions), h);
@@ -113,21 +152,36 @@ uint32_t DiskChecksum(uint64_t key, const uint8_t* control, size_t control_bytes
 }  // namespace
 
 void PipelineCache::LoadDiskShaders() {
-  const std::filesystem::path path = DiskShaderPath();
+  const std::filesystem::path legacy_path = DiskShaderPath();
   char stamp[kDiskStampBytes] = {};
   std::snprintf(stamp, sizeof(stamp), "%s", DekoShaderBuildStamp());
+  const std::filesystem::path path = legacy_path.parent_path() /
+      fmt::format("mw12_deko_shaders_v{}_{:016x}.bin", kDiskVersion, Fnv(stamp, sizeof(stamp)));
   std::vector<uint8_t> data;
-  if (std::ifstream file{path, std::ios::binary}) {
+  auto read = [&](const std::filesystem::path& input) {
+    errno = 0;
+    std::ifstream file{input, std::ios::binary};
+    if (!file) return errno ? errno : EIO;
     data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-  }
+    return file.bad() ? EIO : 0;
+  };
+  const int primary_error = read(path);
+  const bool from_legacy = primary_error == ENOENT;
+  const int read_error = from_legacy ? read(legacy_path) : primary_error;
   const size_t header = sizeof(kDiskMagic) + sizeof(kDiskVersion) + kDiskStampBytes;
-  bool valid = data.size() >= header && std::memcmp(data.data(), kDiskMagic, sizeof(kDiskMagic)) == 0;
-  if (valid) {
+  const char* reason = read_error == ENOENT ? "missing" : read_error ? "read failed" : nullptr;
+  if (!reason && (data.size() < header || std::memcmp(data.data(), kDiskMagic, sizeof(kDiskMagic)))) {
+    reason = "invalid header";
+  }
+  if (!reason) {
     uint32_t version;
     std::memcpy(&version, data.data() + sizeof(kDiskMagic), sizeof(version));
-    valid = version == kDiskVersion &&
-            std::memcmp(data.data() + sizeof(kDiskMagic) + sizeof(version), stamp, kDiskStampBytes) == 0;
+    if (version != kDiskVersion) reason = "different cache version";
+    else if (std::memcmp(data.data() + sizeof(kDiskMagic) + sizeof(version), stamp, kDiskStampBytes)) {
+      reason = "different translator build";
+    }
   }
+  const bool valid = reason == nullptr;
   size_t at = header, kept = 0;
   if (valid) {
     // A record cut short (the game killed while writing) ends the file: what came before is kept.
@@ -153,25 +207,28 @@ void PipelineCache::LoadDiskShaders() {
     }
   }
   std::error_code error;
+  defer_disk_=REXCVAR_GET(mw12_defer_shader_writes);
+  if(defer_disk_)pending_disk_keys_.reserve(4096);
   std::filesystem::create_directories(path.parent_path(), error);
-  if (valid && at == data.size()) {
+  if (valid && !from_legacy && at == data.size()) {
     disk_file_ = std::fopen(path.string().c_str(), "ab");
-  } else {
-    // Another translator build, no file yet, or a torn tail: rewritten with the records still good.
+  } else if (!primary_error || primary_error == ENOENT) {
+    // Keep other builds' files, including the legacy file, untouched.
     disk_file_ = std::fopen(path.string().c_str(), "wb");
     if (disk_file_) {
-      std::fwrite(kDiskMagic, 1, sizeof(kDiskMagic), disk_file_);
-      std::fwrite(&kDiskVersion, 1, sizeof(kDiskVersion), disk_file_);
-      std::fwrite(stamp, 1, kDiskStampBytes, disk_file_);
-      if (valid && at > header) {
-        std::fwrite(data.data() + header, 1, at - header, disk_file_);
+      if (!AppendDiskBytes(disk_file_, kDiskMagic, sizeof(kDiskMagic)) ||
+          !AppendDiskBytes(disk_file_, &kDiskVersion, sizeof(kDiskVersion)) ||
+          !AppendDiskBytes(disk_file_, stamp, sizeof(stamp)) ||
+          (valid && !AppendDiskBytes(disk_file_, data.data() + header, at - header)) ||
+          std::fflush(disk_file_) != 0) {
+        std::fclose(disk_file_);
+        disk_file_ = nullptr;
       }
-      std::fflush(disk_file_);
     }
   }
-  REXLOG_INFO("[mw12r] deko3d shader cache {}: {} shaders read ({} KB){}{}", path.string(), kept, at / 1024,
-              valid ? "" : ", another translator build or no file: started anew",
-              disk_file_ ? "" : ", CANNOT WRITE");
+  REXLOG_INFO("[mw12r] deko3d shader cache {}: {} shaders read ({} KB), {}{}", path.string(), kept,
+              valid ? at / 1024 : 0, reason ? reason : at != data.size() ? "recovered intact prefix" :
+              from_legacy ? "migrated compatible legacy cache" : "valid", disk_file_ ? "" : ", CANNOT WRITE");
 }
 
 bool PipelineCache::FindDiskShader(uint64_t key, DiskShader& out) {
@@ -187,24 +244,31 @@ bool PipelineCache::FindDiskShader(uint64_t key, DiskShader& out) {
 }
 
 void PipelineCache::StoreDiskShader(uint64_t key, const DiskShader& shader) {
-  std::lock_guard<std::mutex> lock(disk_mutex_);
+  {std::lock_guard<std::mutex> lock(disk_mutex_);
   if (!disk_shaders_.emplace(key, shader).second) {
     return;
   }
+  }
+  if(defer_disk_){
+    std::lock_guard<std::mutex> lock(disk_mutex_);
+    pending_disk_keys_.push_back(key);
+    return;
+  }
+  std::lock_guard<std::mutex> io(disk_io_mutex_);
   if (disk_file_) {
     DiskRecord record{key, uint32_t(shader.control.size()), uint32_t(shader.code.size()), shader.interpolators_read,
                       0,
                       DiskChecksum(key, shader.control.data(), shader.control.size(), shader.code.data(),
                                    shader.code.size()),
                       shader.outputs_written};
-    std::fwrite(&record, 1, sizeof(record), disk_file_);
-    std::fwrite(shader.control.data(), 1, shader.control.size(), disk_file_);
-    std::fwrite(shader.code.data(), 1, shader.code.size(), disk_file_);
-    std::fflush(disk_file_);
-  }
-  if (disk_misses_ % 16 == 1) {
-    REXLOG_INFO("[mw12r] deko3d shader cache: {} found on disk, {} compiled ({} in all)", disk_hits_, disk_misses_,
-                disk_shaders_.size());
+    if (!AppendDiskBytes(disk_file_, &record, sizeof(record)) ||
+        !AppendDiskBytes(disk_file_, shader.control.data(), shader.control.size()) ||
+        !AppendDiskBytes(disk_file_, shader.code.data(), shader.code.size()) ||
+        std::fflush(disk_file_) != 0) {
+      REXLOG_WARN("[mw12r] deko3d shader cache: write failed, keeping new variants in memory only");
+      std::fclose(disk_file_);
+      disk_file_ = nullptr;
+    }
   }
 }
 #endif
@@ -271,7 +335,27 @@ void PipelineCache::Shutdown() {
     deko_pipelines_.clear();  // the shaders' code stays in DkContext's heap until it shuts down
   }
   {
-    std::lock_guard<std::mutex> lock(disk_mutex_);
+    std::scoped_lock lock(disk_mutex_,disk_io_mutex_);
+    // The worker has joined. No binaries are copied into the queue.
+    for(const uint64_t key:pending_disk_keys_){
+      if(!disk_file_) break;
+      const auto it=disk_shaders_.find(key);
+      if(it==disk_shaders_.end())continue;
+      const auto& shader=it->second;
+    DiskRecord record{key, uint32_t(shader.control.size()), uint32_t(shader.code.size()), shader.interpolators_read,
+                      0,
+                      DiskChecksum(key, shader.control.data(), shader.control.size(), shader.code.data(),
+                                   shader.code.size()),
+                      shader.outputs_written};
+    if (!AppendDiskBytes(disk_file_, &record, sizeof(record)) ||
+        !AppendDiskBytes(disk_file_, shader.control.data(), shader.control.size()) ||
+        !AppendDiskBytes(disk_file_, shader.code.data(), shader.code.size())) {
+      REXLOG_WARN("[mw12r] deko3d shader cache: write failed, keeping new variants in memory only");
+      std::fclose(disk_file_);
+      disk_file_ = nullptr;
+    }
+    }
+    pending_disk_keys_.clear();
     if (disk_file_) {
       std::fclose(disk_file_);
       disk_file_ = nullptr;
@@ -491,6 +575,11 @@ void PipelineCache::WritePipelineCache(uint32_t count) {
 }
 
 void PipelineCache::PipelineWorker() {
+#if defined(MW12_DEKO3D)
+  if (REXCVAR_GET(mw12_shader_worker_core3)) {
+    PreferFourthCore("async shader worker");
+  }
+#endif
   for (;;) {
     PipelineJob job;
     {
@@ -727,6 +816,12 @@ gpu::PipelineHandle PipelineCache::CreateDekoPipeline(const PipelineKey& key, co
   }
   for (uint32_t step = 0; step < stages; ++step) {
     const uint32_t stage = stages - 1 - step;
+    nir_key.road_planar = 0;
+    if (stage == 1 && key.pixel_shader &&
+        RoadPlanar(static_cast<const ShaderLibrary::Shader*>(key.pixel_shader)->resource_id)) {
+      const auto mode = REXCVAR_GET(mw12_road_planar);
+      if (mode >= 1 && mode <= 3) nir_key.road_planar = mode;
+    }
     const auto* loaded = static_cast<const LoadedShader*>(stage ? key.nir_pixel : key.nir_vertex);
     // From the disk cache, else translated and compiled (and stored).
     const uint64_t disk_key = DiskShaderKey(stage, loaded->code, nir_key);

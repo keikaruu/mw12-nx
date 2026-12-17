@@ -345,9 +345,17 @@ void Renderer::BackSwap(rex::ui::Presenter* presenter, uint32_t frontbuffer, uin
                         uint32_t height) {
   // The watched pages (texture cache, kept vertex data): past the limit, the textures unused the longest stop being
   // watched until the runs are 3/4 of it; every watch is dropped if that cannot get them below the limit.
-  if (const int32_t evict = REXCVAR_GET(mw12_texture_evict_frames); evict > 0 && ++evict_check_frames_ >= 30) {
-    evict_check_frames_ = 0;
-    textures_->EvictUnused(uint32_t(evict), 64);
+  const int32_t evict = REXCVAR_GET(mw12_texture_evict_frames);
+  if(evict>0){
+    ++evict_check_frames_;
+    switch(evict_check_frames_){
+      case 7: case 15: case 22: case 30:
+        textures_->EvictUnused(uint32_t(evict),16);break;
+      default:break;
+    }
+  }
+  if(evict>0 && evict_check_frames_>=30){
+    evict_check_frames_=0;
     // Memory: less than the reserve in one piece (the heap is shared with the game's own allocations) and the cache
     // lets go of what the last 2 s did not use. Without it the town ran the heap out after a few minutes and deko3d
     // aborted the process (2026-11-04).
@@ -355,15 +363,7 @@ void Renderer::BackSwap(rex::ui::Presenter* presenter, uint32_t frontbuffer, uin
     if (reserve && !vk_.HasHeadroom(reserve)) {
       textures_->RelievePressure(60);
     }
-    // Every 10 s: the largest piece the heap has (doubling probes up to 2 GB), for the log.
-    if (++headroom_reports_ % 10 == 0) {
-      uint64_t free_mb = 0;
-      for (uint64_t mb = 16; mb <= 2048 && vk_.HasHeadroom(mb << 20); mb *= 2) {
-        free_mb = mb;
-      }
-      REXLOG_INFO("[mw12r] heap headroom: at least {} MB in one piece; images not created for want of memory: {}",
-                  free_mb, vk_.alloc_failures());
-    }
+    // Quiet build: retain reserve checks, omit logging-only heap probes.
   }
   if (textures_->memory_short()) {
     textures_->RelievePressure(30);  // an image could not be created this frame
@@ -627,6 +627,7 @@ void Renderer::BackSwap(rex::ui::Presenter* presenter, uint32_t frontbuffer, uin
   }
   ApplyCompleted();
   ++frame_;
+  if (textures_) textures_->SetRecordFrame(uint32_t(frame_));
   edram_.SetFrame(frame_);
   LatchFrameCvars();
   if (const int32_t probe = REXCVAR_GET(mw12_guest_gpu_probe); probe && !guest_gpu_probe_done_) {

@@ -48,6 +48,7 @@ cmake --install out/build/win-amd64 --config RelWithDebInfo
 Pop-Location
 
 & ./sdk/out/install/win-amd64/bin/rexglue.exe codegen app/mw12_manifest.toml --ignore-stamp
+python tools/switch/prepare_vectors.py
 $sdkInstall = (Resolve-Path sdk/out/install/win-amd64).Path
 Push-Location app
 cmake --preset win-amd64-relwithdebinfo "-DCMAKE_PREFIX_PATH=$sdkInstall"

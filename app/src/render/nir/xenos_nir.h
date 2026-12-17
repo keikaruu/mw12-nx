@@ -11,6 +11,7 @@ namespace mw12::render {
 
 // What a pipeline fixes about one of its shaders: emitted as constants in the NIR instead of read at run time.
 struct NirShaderKey {
+  uint32_t road_planar = 0;
   // Vertex shaders: the decode word of each vertex fetch instruction in program order (the shared block's v[79..82]
   // layout: destination swizzle, packed format, signed, normalized, exp_adjust).
   uint32_t fetch_codes[16] = {};

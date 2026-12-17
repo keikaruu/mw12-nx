@@ -17,7 +17,9 @@
 // The game DLL's hooks (spin_waits.cpp) reach the executable's recorder by export on PC and directly on the Switch.
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #ifdef _WIN32
@@ -57,4 +59,26 @@ extern std::atomic<uint64_t> g_record_busy_ns;    // record thread, spans with p
 extern std::atomic<uint64_t> g_gpu_busy_ns;       // deko3d submission times as they come back
 extern std::atomic<uint32_t> g_ring_handle;       // real thread handles (Switch), for their CPU time
 extern std::atomic<uint32_t> g_record_handle;
+#if defined(MW12_DEKO3D)
+enum class TestProfile : int32_t { Config, Control, Readback, Verify, Geometry, TextureConstants, BakedPipeline };
+extern std::atomic<TestProfile> g_test_profile;
+
+inline int TestSetting(int configured, TestProfile candidate, int verify = 0) {
+  const auto profile = g_test_profile.load(std::memory_order_relaxed);
+  if (profile == TestProfile::Config) return configured;
+  if (profile == TestProfile::Verify) return verify;
+  return profile == candidate;
+}
+
+struct OverlayStats {
+  std::array<float, 96> frame_ms{};
+  size_t next = 0, count = 0;
+  float main_cpu = 0, job_wait = 0, fence_wait = 0, limiter = 0;
+  float ring_cpu = 0, record_cpu = 0, gpu_busy = 0, mixer_cpu = 0, sim_periods = 0;
+};
+void SetOverlayEnabled(bool enabled);
+bool ReadOverlay(OverlayStats& stats);
+void SetTestProfile(TestProfile profile);
+void DumpTestFlight();
+#endif
 }  // namespace mw12::render::flight

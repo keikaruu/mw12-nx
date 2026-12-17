@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 #include <unordered_set>
@@ -48,6 +49,7 @@ extern "C" void (*g_rex_before_exit)();                                // rex_ap
 extern "C" {
 #include <switch/display/native_window.h>
 }
+#include <switch.h>
 #endif
 #include "nir/deko_shader.h"
 #include <rex/graphics/pipeline/shader/shader.h>
@@ -81,6 +83,7 @@ REXCVAR_DEFINE_INT32(mw12_dump_memexport_from, 0, "MW12",
                      "MW12 renderer: mw12_dump_memexport starts at this memory export draw (e.g. one in gameplay)");
 REXCVAR_DECLARE(std::string, mw12_dump_dir);
 REXCVAR_DECLARE(int32_t, mw12_resolve_readback_texels);
+REXCVAR_DEFINE_BOOL(mw12_compact_shared, false, "MW12", "Upload only the active deko3d shared uniform ranges");
 REXCVAR_DEFINE_INT32(mw12_shared_texture_payload, 0, "MW12",
                      "Reuse the prepared texture portion of shared constants when only draw inputs change: "
                      "0 off, 1 on, 2 compare with ordinary construction");
@@ -170,6 +173,7 @@ constexpr int32_t kMemexportSyncDefault = 0;  // 1 cost the console a third of i
 #else
 constexpr int32_t kMemexportSyncDefault = 1;
 #endif
+REXCVAR_DEFINE_BOOL(mw12_light_fence, false, "MW12", "Use a submission fence for synchronous light exports");
 REXCVAR_DEFINE_INT32(mw12_memexport_sync, kMemexportSyncDefault, "MW12",
                      "MW12 renderer: memory export results the game's CPU reads (its lighting tile lists) must be "
                      "there first (0: no wait: now and then the previous frame's, sky-coloured blocks on edges against "
@@ -794,7 +798,7 @@ void Renderer::OnShaderLoad(uint32_t type, const uint32_t* guest_code, uint32_t 
     if (NirShaders().any()) {
       loaded.code.assign(guest_code, guest_code + dword_count);
       ShaderLibrary::MicrocodeConstantRange(guest_code, dword_count, loaded.code_constant_first,
-                                            loaded.code_constant_end);
+                                            loaded.code_constant_end, loaded.gap_begin, loaded.gap_end, loaded.static_skip);
     }
 #endif
     if (loaded.shader && type == 0) {
@@ -840,6 +844,198 @@ void Renderer::OnShaderLoad(uint32_t type, const uint32_t* guest_code, uint32_t 
 
 
 #if defined(MW12_DEKO3D)
+namespace {
+
+// Small diagnostic font. Each column stores seven pixels, top to bottom.
+constexpr uint8_t kProfilerGlyphs[][5] = {
+    {0x3e,0x51,0x49,0x45,0x3e}, {0,0x42,0x7f,0x40,0}, {0x42,0x61,0x51,0x49,0x46},
+    {0x21,0x41,0x45,0x4b,0x31}, {0x18,0x14,0x12,0x7f,0x10}, {0x27,0x45,0x45,0x45,0x39},
+    {0x3c,0x4a,0x49,0x49,0x30}, {1,0x71,9,5,3}, {0x36,0x49,0x49,0x49,0x36},
+    {6,0x49,0x49,0x29,0x1e},
+    {0x7e,0x11,0x11,0x11,0x7e}, {0x7f,0x49,0x49,0x49,0x36}, {0x3e,0x41,0x41,0x41,0x22},
+    {0x7f,0x41,0x41,0x22,0x1c}, {0x7f,0x49,0x49,0x49,0x41}, {0x7f,9,9,9,1},
+    {0x3e,0x41,0x49,0x49,0x7a}, {0x7f,8,8,8,0x7f}, {0,0x41,0x7f,0x41,0},
+    {0x20,0x40,0x41,0x3f,1}, {0x7f,8,0x14,0x22,0x41}, {0x7f,0x40,0x40,0x40,0x40},
+    {0x7f,2,0xc,2,0x7f}, {0x7f,4,8,0x10,0x7f}, {0x3e,0x41,0x41,0x41,0x3e},
+    {0x7f,9,9,9,6}, {0x3e,0x41,0x51,0x21,0x5e}, {0x7f,9,0x19,0x29,0x46},
+    {0x46,0x49,0x49,0x49,0x31}, {1,1,0x7f,1,1}, {0x3f,0x40,0x40,0x40,0x3f},
+    {0x1f,0x20,0x40,0x20,0x1f}, {0x3f,0x40,0x38,0x40,0x3f}, {0x63,0x14,8,0x14,0x63},
+    {7,8,0x70,8,7}, {0x61,0x51,0x49,0x45,0x43},
+    {0,0x60,0x60,0,0}, {8,8,8,8,8}, {8,8,0x3e,8,8},
+};
+constexpr uint32_t kProfilerWidth = 544, kProfilerHeight = 234;
+constexpr uint32_t kProfilerMargin = 12;
+constexpr const char* kTestProfiles[] = {"CONFIG", "CONTROL", "READBACK", "VERIFY",
+                                         "GEOMETRY", "TEXTURE", "PIPELINE"};
+constexpr auto kTestDuration = std::chrono::seconds(25);
+
+struct ProfilerPanel {
+  PadState pad{};
+  bool chord_down = false;
+  bool visible = false;
+  std::chrono::steady_clock::time_point next_update{};
+  std::chrono::steady_clock::time_point test_deadline{};
+  flight::TestProfile selected = flight::TestProfile::Config;
+  flight::TestProfile candidate = flight::TestProfile::Geometry;
+  unsigned test_phase = 0;
+  std::array<uint32_t, kProfilerWidth * kProfilerHeight> pixels{};
+
+  ProfilerPanel() { padInitializeDefault(&pad); }
+
+  void Rect(unsigned x, unsigned y, unsigned width, unsigned height, uint32_t color) {
+    for (unsigned row = y; row < std::min(y + height, kProfilerHeight); ++row) {
+      if (x < kProfilerWidth) {
+        std::fill_n(pixels.data() + row * kProfilerWidth + x, std::min(width, kProfilerWidth - x), color);
+      }
+    }
+  }
+
+  void Text(unsigned x, unsigned y, const char* text, uint32_t color = 0xfff0eee9) {
+    for (; *text && x + 10 <= kProfilerWidth; ++text, x += 12) {
+      const char c = *text;
+      const int glyph = c >= '0' && c <= '9' ? c - '0' :
+                        c >= 'A' && c <= 'Z' ? 10 + c - 'A' :
+                        c == '.' ? 36 : c == '-' ? 37 : c == '+' ? 38 : -1;
+      if (glyph < 0) continue;
+      for (unsigned column = 0; column < 5; ++column) {
+        for (unsigned row = 0; row < 7; ++row) {
+          if (kProfilerGlyphs[glyph][column] & (1u << row)) Rect(x + column * 2, y + row * 2, 2, 2, color);
+        }
+      }
+    }
+  }
+
+  void Refresh(const flight::OverlayStats& stats) {
+    pixels.fill(0xff211912);
+    Text(12, 9, "MW12 PROFILER", 0xfffdcd83);
+    Text(414, 9, "L3 + R3");
+    if (!stats.count) {
+      Text(12, 38, "WAITING FOR FRAME DATA");
+      return;
+    }
+
+    constexpr unsigned top = 36, height = 60, left = 12, stride = 4;
+    constexpr float scale_ms = 80.0f, target_ms = 1000.0f / 30.0f;
+    const unsigned budget_y = top + height - unsigned(target_ms * height / scale_ms);
+    Rect(left, top, 384, height, 0xff332820);
+    Rect(left, budget_y, 384, 1, 0xffa08b72);
+    float sum = 0.0f, peak = 0.0f;
+    const size_t first = (stats.next + stats.frame_ms.size() - stats.count) % stats.frame_ms.size();
+    for (size_t i = 0; i < stats.count; ++i) {
+      const float ms = stats.frame_ms[(first + i) % stats.frame_ms.size()];
+      sum += ms;
+      peak = std::max(peak, ms);
+      const unsigned bar = std::clamp(unsigned(std::min(ms, scale_ms) * height / scale_ms), 1u, height);
+      Rect(left + unsigned(i) * stride, top + height - bar, stride - 1, bar,
+           ms > target_ms ? 0xff6474fb : 0xffa9d57f);
+    }
+    Text(410, 42, "80 MS");
+    Text(410, 66, "33 MS");
+    char line[52];
+    std::snprintf(line, sizeof(line), "FRAME %4.1f MS  FPS %4.1f  PEAK %4.1f",
+                  sum / stats.count, sum > 0.0f ? 1000.0f * stats.count / sum : 0.0f, peak);
+    Text(12, 106, line);
+    std::snprintf(line, sizeof(line), "MAIN CPU %4.1f  JOB WAIT %4.1f", stats.main_cpu, stats.job_wait);
+    Text(12, 127, line);
+    std::snprintf(line, sizeof(line), "RING CPU %4.1f  RECORD CPU %4.1f", stats.ring_cpu, stats.record_cpu);
+    Text(12, 145, line);
+    std::snprintf(line, sizeof(line), "GPU BUSY %4.1f  MIXER CPU %4.1f", stats.gpu_busy, stats.mixer_cpu);
+    Text(12, 163, line);
+    std::snprintf(line, sizeof(line), "FENCE %4.1f  LIMIT %4.1f  SIM %2.0f", stats.fence_wait,
+                  stats.limiter, stats.sim_periods);
+    Text(12, 181, line);
+    Text(12, 200, "DETAIL MS LAST FRAME", 0xffa8a397);
+    const auto active = flight::g_test_profile.load(std::memory_order_relaxed);
+    if (test_phase) {
+      const auto remaining = std::chrono::ceil<std::chrono::seconds>(
+          test_deadline - std::chrono::steady_clock::now()).count();
+      std::snprintf(line, sizeof(line), "A B %u-2  %s  %lld S", test_phase, kTestProfiles[int(active)],
+                    static_cast<long long>(std::max<int64_t>(0, remaining)));
+    } else {
+      std::snprintf(line, sizeof(line), "PROFILE %s", kTestProfiles[int(active)]);
+    }
+    Text(12, 218, line, 0xfffdcd83);
+  }
+
+  void EndTest() {
+    test_phase = 0;
+    flight::SetTestProfile(selected);
+    flight::DumpTestFlight();
+    next_update = {};
+  }
+
+  void UpdateTest(uint64_t buttons, uint64_t pressed, std::chrono::steady_clock::time_point now) {
+    if (buttons & HidNpadButton_StickL) {
+      if (pressed & HidNpadButton_Left) {
+        if (test_phase) {
+          EndTest();
+          return;
+        }
+        candidate = selected == flight::TestProfile::Readback || selected >= flight::TestProfile::Geometry
+                        ? selected : flight::TestProfile::Geometry;
+        test_phase = 1;
+        test_deadline = now + kTestDuration;
+        flight::SetTestProfile(flight::TestProfile::Control);
+        next_update = {};
+        return;
+      }
+      if (!test_phase && (pressed & HidNpadButton_Right)) {
+        selected = flight::TestProfile((int(selected) + 1) % std::size(kTestProfiles));
+        flight::SetTestProfile(selected);
+        next_update = {};
+      }
+    }
+    if (test_phase && now >= test_deadline) {
+      if (test_phase == 1) {
+        test_phase = 2;
+        test_deadline = now + kTestDuration;
+        flight::SetTestProfile(candidate);
+        next_update = {};
+      } else {
+        EndTest();
+      }
+    }
+  }
+
+  void Draw(DkContext& context, const gpu::dk::Image& image) {
+    padUpdate(&pad);
+    constexpr uint64_t chord = HidNpadButton_StickL | HidNpadButton_StickR;
+    const uint64_t buttons = padGetButtons(&pad);
+    const bool down = (buttons & chord) == chord;
+    if (down && !chord_down) {
+      visible = !visible;
+      if (!visible && test_phase) EndTest();
+      flight::SetOverlayEnabled(visible);
+      next_update = {};
+    }
+    chord_down = down;
+    if (!visible || image.width < kProfilerWidth + kProfilerMargin || image.height < kProfilerHeight + kProfilerMargin)
+      return;
+
+    const auto now = std::chrono::steady_clock::now();
+    UpdateTest(buttons, padGetButtonsDown(&pad), now);
+    if (now >= next_update) {
+      flight::OverlayStats stats;
+      if (flight::ReadOverlay(stats)) {
+        Refresh(stats);
+        next_update = now + std::chrono::milliseconds(250);
+      }
+    }
+    DkContext::Upload upload;
+    if (!context.Allocate(sizeof(pixels), 256, upload)) return;
+    std::memcpy(upload.data, pixels.data(), sizeof(pixels));
+    DkImageView view;
+    dkImageViewDefaults(&view, &image.image);
+    const DkCopyBuf src{upload.buffer + upload.offset, kProfilerWidth * 4, kProfilerHeight};
+    const DkImageRect dst{kProfilerMargin, kProfilerMargin, 0, kProfilerWidth, kProfilerHeight, 1};
+    const auto cmd = context.command_buffer();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+    dkCmdBufCopyBufferToImage(cmd, &src, &view, &dst, 0);
+  }
+};
+
+}  // namespace
+
 void Renderer::PresentDeko(gpu::ImageHandle source, uint32_t width, uint32_t height) {
   const int slot = swapchain_->Acquire(vk_);
   vk_.BeginFrame();
@@ -949,6 +1145,8 @@ void Renderer::LatchFrameCvars() {
   c.barrier_narrow = REXCVAR_GET(mw12_barrier_narrow);
   c.depth_handover = REXCVAR_GET(mw12_depth_handover);
   c.submit_draws = REXCVAR_GET(mw12_submit_draws);
+  c.compact_shared = REXCVAR_GET(mw12_compact_shared);
+  c.texture_payload_mode = REXCVAR_GET(mw12_shared_texture_payload);
   c.setup_cache = REXCVAR_GET(mw12_setup_cache);
   c.setup_verify = REXCVAR_GET(mw12_setup_verify);
   // The setup cache needs the register deltas (the record thread) and the latched cvars (lean).
@@ -1375,14 +1573,16 @@ void Renderer::FrontWaitDone(uint64_t seq) {
   front_ticks_[kPhaseFrontWait] += Ticks() - start;
 }
 
-void Renderer::FrontSync() {
+void Renderer::FrontSync() { FrontSyncImpl(false); }
+
+void Renderer::FrontSyncImpl(bool light) {
   const uint64_t start = Ticks();
   ++front_stats_.front_syncs;
   if (!queue_) {
     Flush(true);
   } else {
     const uint64_t id = ++sync_sent_;
-    ValuePacket packet{{kPacketSync, sizeof(ValuePacket)}, uint32_t(id), uint32_t(id >> 32)};
+    ValuePacket packet{{light ? kPacketLightSync : kPacketSync, sizeof(ValuePacket)}, uint32_t(id), uint32_t(id >> 32)};
     Send(packet.header, false, true);
     while (sync_done_.load(std::memory_order_acquire) < id && !queue_->stopped()) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -1496,6 +1696,25 @@ void Renderer::OnDraw(const uint32_t* registers, const CommandStream::Draw& draw
                                                           (front_ps_.shader && front_ps_.shader->memexport)))) {
     SendConstants(registers);  // memory export draws (a few a frame) read them in diagnostics
   }
+  // The tile culling pass reads 64 float4 light spheres from a rotating CPU
+  // buffer. Preserve the version belonging to these draw constants before
+  // the producer can recycle it while the record thread is behind.
+  if (reason == kDrawn && packet.ps.shader &&
+      packet.ps.shader->resource_id == 0x01010008C8348B4Aull) {
+    xenos::xe_gpu_texture_fetch_t f;
+    std::memcpy(&f, regs.FetchConstant(2 * 6), sizeof(f));
+    if (uint32_t(f.type) == 2 && uint32_t(f.format) == 38 &&
+        f.dimension == xenos::DataDimension::k2DOrStacked && !f.tiled && !f.stacked &&
+        f.size_2d.width == 63 && !f.size_2d.height && !f.packed_mips &&
+        f.base_address && f.base_address < 0x20000) {
+      LightTablePacket table;
+      table.header = {kPacketLightTable, sizeof(table)};
+      table.base = uint32_t(f.base_address) << 12;
+      table.reserved = 0;
+      std::memcpy(table.bytes, memory_->TranslatePhysical(table.base), sizeof(table.bytes));
+      Send(table.header, false, false);
+    }
+  }
   Send(packet.header, true, false);
   if (reason == kDrawResolve &&
       (REXCVAR_GET(mw12_resolve_write_sync) || !REXCVAR_GET(mw12_resolve_readback_sync).empty())) {
@@ -1512,8 +1731,12 @@ void Renderer::OnDraw(const uint32_t* registers, const CommandStream::Draw& draw
     // reference renderer's synchronous readback does.
     const std::string& sync = REXCVAR_GET(mw12_resolve_readback_sync);
     const int32_t limit = REXCVAR_GET(mw12_resolve_readback_texels);
-    if (!sync.empty() && (limit < 0 || uint64_t(width) * height <= uint64_t(limit)) &&
-        (sync == "all" || sync.find(fmt::format("{:08X}", base)) != std::string::npos)) {
+    // Pitch can include padding (32x880 for a 16x880 tile table). The actual
+    // readback limit is applied to the copy rectangle in EdramTargets.
+    // Always honor explicit fences even when the padded extent exceeds it.
+    if (!sync.empty() && (sync == "all"
+        ? (limit < 0 || uint64_t(width) * height <= uint64_t(limit))
+        : sync.find(fmt::format("{:08X}", base)) != std::string::npos)) {
       FrontSync();
     }
   }
@@ -1533,7 +1756,8 @@ void Renderer::OnDraw(const uint32_t* registers, const CommandStream::Draw& draw
     if (REXCVAR_GET(mw12_memexport_sync) == 1 &&
         (windows.empty() ||
          windows.find(fmt::format("{:08X}", packet.memexport_window[0] & 0x1FFFFFFF)) != std::string::npos)) {
-      FrontSync();
+      FrontSyncImpl((packet.memexport_window[0] & 0x1FFFFFFF) == 0x1E8EC000u &&
+                    REXCVAR_GET(mw12_light_fence));
     }
     export_seq_ = front_seq_;
   }
@@ -1774,6 +1998,13 @@ void Renderer::BackPacket(const PacketHeader& packet, const uint32_t* registers)
       ApplyRegisterDeltas(words + 2, count);
       break;
     }
+    case kPacketLightTable: {
+      const auto& table = reinterpret_cast<const LightTablePacket&>(packet);
+      textures_->SetLightTable(table.base, table.bytes);
+      fetch_dirty_ |= 1u << 2;
+      setup_dirty_ = true;
+      break;
+    }
     case kPacketConstants:
       std::memcpy(back_registers_.get() + 0x4000, &packet + 1, 0x900 * 4);
       setup_dirty_ = true;  // the fetch constants are in the block
@@ -1839,9 +2070,26 @@ void Renderer::BackPacket(const PacketHeader& packet, const uint32_t* registers)
       poll_pending_ = poll;
       break;
     }
+    case kPacketLightSync:
     case kPacketSync: {
       const auto& value = reinterpret_cast<const ValuePacket&>(packet);
-      Flush(true);
+      if (packet.type == kPacketLightSync) {
+        // Keep the guest blocked until all preceding writes are visible.
+        Flush(false);
+        const auto submission = vk_.submitted_frames();
+        if (submission && !vk_.WaitSubmission(submission, 30'000'000)) {
+          Flush(true);
+        } else {
+          ApplyCompleted();
+          if (!HasAsyncPending() && results_.first_open() <= submission) {
+            results_.WaitReadbacks(submission);
+            ApplyCompleted();
+          }
+          if (HasPending() || HasAsyncPending()) Flush(true);
+        }
+      } else {
+        Flush(true);
+      }
       sync_done_.store(uint64_t(value.a) | (uint64_t(value.b) << 32), std::memory_order_release);
       break;
     }
@@ -1878,6 +2126,7 @@ void Renderer::BackDrawPacket(const Regs& regs, const DrawPacket& packet) {
   const uint64_t start = BackTicks();
   draw_start_ = start;
   const uint32_t reason = BackDraw(regs, packet);
+  if (packet.ps.shader && packet.ps.shader->resource_id == 0x01010008C8348B4Aull) textures_->ClearLightTable();
   const uint64_t end = BackTicks();
   phase_ticks_[kPhaseDraw] += end - start;
   if (record_start_) {
@@ -2889,29 +3138,60 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
   std::memcpy(inputs.ndc, vp.ndc_scale, 8);
   std::memcpy(inputs.ndc + 2, vp.ndc_offset, 8);
   std::memcpy(inputs.loops, regs.LoopConstants(), sizeof(inputs.loops));
-  const bool shared_reused = same_slots && !vertex_export && !pixel_export && shared_.inputs_valid &&
+  // Deko NIR reads bindless handles only. Keep the original UBO offsets.
+  bool compact = false;
+#if defined(MW12_DEKO3D)
+  compact = lean_ && lean_cvars_.compact_shared && textures_->handles() &&
+            !lean_cvars_.verify_bindings && lean_cvars_.texture_payload_mode == 1;
+#endif
+  const bool covered = shared_.compact == compact &&
+                       (!compact || !(used_slots & ~shared_.uploaded_slots));
+  const bool shared_reused = covered && same_slots && !vertex_export && !pixel_export && shared_.inputs_valid &&
                              shared_.submission == vk_.submitted_frames() && shared_.shared.buffer &&
                              std::memcmp(&inputs, &shared_.inputs, sizeof(inputs)) == 0;
   if (shared_reused) {
     shared_block = shared_.shared;
   } else {
     uint32_t shared[kSharedUint4Count * 4];
-    const int32_t texture_payload_mode = REXCVAR_GET(mw12_shared_texture_payload);
+    int32_t texture_payload_mode = lean_ ? lean_cvars_.texture_payload_mode : REXCVAR_GET(mw12_shared_texture_payload);
+#if defined(MW12_DEKO3D)
+    texture_payload_mode = flight::TestSetting(texture_payload_mode, flight::TestProfile::TextureConstants, 2);
+#endif
     // A changed layout, viewport or loop constant does not change texture descriptors or handles. Keep their
     // CPU payload even across submissions; only the GPU upload itself is submission-owned. A previous memexport
     // block is excluded so its export window cannot leak into an ordinary draw.
-    const bool reuse_texture_payload = texture_payload_mode && same_slots && shared_.inputs_valid;
-    if (reuse_texture_payload && texture_payload_mode != 2) {
-      std::memcpy(shared, shared_.shared_copy, sizeof(shared));
+    const bool reuse_texture_payload = covered && texture_payload_mode && same_slots && shared_.inputs_valid;
+    // The texture prefix and bindless handle suffix remain in shared_copy.
+    // Build only the dynamic middle. Verification still builds all 116 vectors.
+    const bool patch_dynamic = reuse_texture_payload && texture_payload_mode == 1;
+    const uint32_t first_word = patch_dynamic ? kSharedMisc * 4 : (compact ? kSharedSlotInvSize * 4 : 0);
+    const size_t compare_bytes = patch_dynamic ? (kSharedSlotHandles - kSharedMisc) * 16 : sizeof(shared) - first_word * 4;
+    const bool tight = compact;
+    const unsigned spanBytes=used_slots?(32u-__builtin_clz(used_slots))*16:0;
+    const bool split=tight && !patch_dynamic && spanBytes<512;
+    const auto init_middle=[&](){
+      // All of remap, loops and fetch codes get overwritten. Zero only the holes.
+      static_assert(sizeof(layout.fetch_codes)==64);
+      std::memset(shared+kSharedMisc*4,0,48);
+      std::memset(shared+kSharedMemExport*4,0,16);
+    };
+    if (patch_dynamic) {
+      if(tight)init_middle();else std::memset(shared + first_word, 0, compare_bytes);
     } else {
-      std::memset(shared, 0, sizeof(shared));
+      if(tight){
+        std::memset(shared+kSharedSlotInvSize*4,0,spanBytes);
+        std::memset(shared+kSharedSlotHandles*4,0,spanBytes);
+        init_middle();
+      }else std::memset(shared + first_word, 0, compare_bytes);
       // The slots the shaders read (the others are never looked at).
       for (uint32_t bits = used_slots; bits; bits &= bits - 1) {
         const uint32_t slot = uint32_t(__builtin_ctz(bits));
+        if (!compact) {
         shared[(kSharedSlotTextures + slot) * 4 + 0] = slots[slot].image_2d;
         shared[(kSharedSlotTextures + slot) * 4 + 1] = slots[slot].image_3d;
         shared[(kSharedSlotTextures + slot) * 4 + 2] = slots[slot].image_cube;
         shared[(kSharedSlotTextures + slot) * 4 + 3] = slots[slot].sampler;
+        }
         std::memcpy(&shared[(kSharedSlotInvSize + slot) * 4 + 0], &slots[slot].inv_width, 4);
         std::memcpy(&shared[(kSharedSlotInvSize + slot) * 4 + 1], &slots[slot].inv_height, 4);
         std::memcpy(&shared[(kSharedSlotInvSize + slot) * 4 + 2], &slots[slot].uv_scale_x, 4);
@@ -2954,15 +3234,31 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
       edram_.NoteShaderStores();
       BindMemExportWindow(regs, p.memexport_window, vertex_export, pixel_export, &shared[kSharedMemExport * 4]);
     }
-    if (shared_.submission == vk_.submitted_frames() && shared_.shared.buffer &&
-        std::memcmp(shared_.shared_copy, shared, sizeof(shared)) == 0) {
+    if (covered && shared_.submission == vk_.submitted_frames() && shared_.shared.buffer &&
+        (split ? (!std::memcmp(shared_.shared_copy+128,shared+128,spanBytes) &&
+                    !std::memcmp(shared_.shared_copy+256,shared+256,320+spanBytes)):
+                  !std::memcmp(shared_.shared_copy + first_word,shared + first_word,compare_bytes))) {
       shared_block = shared_.shared;
     } else {
       if (!vk_.Allocate(kSharedUint4Count * 16, 256, shared_block)) {
         return kDrawFailed;
       }
-      std::memcpy(shared_block.data, shared, sizeof(shared));
-      std::memcpy(shared_.shared_copy, shared, sizeof(shared));
+      if(split){
+        std::memcpy(shared_.shared_copy+128,shared+128,spanBytes);
+        std::memcpy(shared_.shared_copy+256,shared+256,320+spanBytes);
+      }else std::memcpy(shared_.shared_copy + first_word, shared + first_word, compare_bytes);
+      shared_.compact = compact;
+      shared_.uploaded_slots = used_slots;
+      if (compact) {
+        const auto* src = reinterpret_cast<const uint8_t*>(shared_.shared_copy);
+        auto* dst = shared_block.data;
+        // Align both writes to cache lines and keep unused gaps outside the read set.
+        const uint32_t span = tight ? spanBytes : used_slots ? ((32u - __builtin_clz(used_slots) + 3u) & ~3u) * 16u : 0u;
+        if (span) std::memcpy(dst + 512, src + 512, span);
+        std::memcpy(dst + 1024, src + 1024, 320 + span);
+      } else {
+        std::memcpy(shared_block.data, shared_.shared_copy, sizeof(shared));
+      }
       shared_.shared = shared_block;
       shared_.submission = vk_.submitted_frames();
     }
@@ -3380,13 +3676,18 @@ bool Renderer::BindMemExportWindow(const Regs& regs, const uint32_t window[2], b
   if (!size) {
     return false;
   }
-  // The window's current contents go in (the shader writes only the exported elements); after the
-  // GPU is done, the words that changed go back to guest memory.
+  // The light-list export writes 16 RGBA8 texels per tile, with 32 texels
+  // of pitch. Distinguish its actual writes from the untouched padding.
+  const uint32_t physical = begin & 0x1FFFFFFF;
+  const uint32_t input = regs.FetchConstant(0)[1] & 0x1FFFF000u;
+  const bool light_list = pixel && !vertex && physical == 0x1E8EC000u &&
+                          input == 0x1E898000u && size == 880u * 128u &&
+                          pixel_shader_.shader && pixel_shader_.shader->resource_id == 0x8000000000047398ull;
+  // Sparse exports still need a snapshot of the exact bytes supplied to the GPU.
   const uint8_t* guest = memory_->TranslatePhysical(begin & 0x1FFFFFFF);
+  // Copy directly into CPU-cached readback memory. Comparison for dense
+  // lighting rows uses the destination at completion, not the pre-draw copy.
   std::memcpy(buffer.data, guest, size);
-  vk_.FlushUpload(buffer, size);
-  std::vector<uint32_t> snapshot(size / 4);
-  std::memcpy(snapshot.data(), guest, size);
   rex::memory::Memory* memory = memory_;
   const gpu::Context* context = &vk_;
   const auto* result = reinterpret_cast<const uint32_t*>(buffer.data);
@@ -3394,10 +3695,16 @@ bool Renderer::BindMemExportWindow(const Regs& regs, const uint32_t window[2], b
   const int64_t dump_from = REXCVAR_GET(mw12_dump_memexport_from);
   const bool dump = int64_t(sequence) >= dump_from &&
                     int64_t(sequence) < dump_from + int64_t(REXCVAR_GET(mw12_dump_memexport));
+  std::vector<uint32_t> snapshot;
+  if (!light_list || dump) {
+    snapshot.resize(size / 4);
+    std::memcpy(snapshot.data(), buffer.data, size);
+  }
+  vk_.FlushUpload(buffer, size);
   TextureCache* textures = textures_.get();
   const std::string& never_far = REXCVAR_GET(mw12_tiles_never_far);
   const bool tiles = !never_far.empty() && never_far.find(fmt::format("{:08X}", begin & 0x1FFFFFFF)) != std::string::npos;
-  AddPending([memory, context, buffer, result, begin, size, sequence, dump, textures, tiles,
+  AddPending([memory, context, buffer, result, begin, size, sequence, dump, textures, tiles, light_list,
               snapshot = std::move(snapshot)]() {
     context->InvalidateUpload(buffer, size);
     if (tiles) {
@@ -3411,12 +3718,28 @@ bool Renderer::BindMemExportWindow(const Regs& regs, const uint32_t window[2], b
     }
     auto* words = memory->TranslatePhysical<uint32_t*>(begin & 0x1FFFFFFF);
     uint32_t changed = 0, nonzero = 0;
-    for (uint32_t i = 0; i < size / 4; ++i) {
-      nonzero += result[i] != 0;
-      if (result[i] != snapshot[i]) {
-        words[i] = result[i];
-        ++changed;
+    if (light_list) {
+      // Only the first cache line of each two-line row belongs to this draw.
+      // Compare against live output to preserve ordered A -> B -> A writes.
+      for (uint32_t row = 0; row < size / 4; row += 32) {
+        if (std::memcmp(words + row, result + row, 64) == 0) continue;
+        for (uint32_t i = row; i < row + 16; ++i) {
+          if (words[i] != result[i]) {
+            words[i] = result[i];
+            ++changed;
+          }
+        }
       }
+    } else {
+      for (uint32_t i = 0; i < size / 4; ++i) {
+        if (result[i] != snapshot[i]) {
+          words[i] = result[i];
+          ++changed;
+        }
+      }
+    }
+    if (sequence < 24) {
+      for (uint32_t i = 0; i < size / 4; ++i) nonzero += result[i] != 0;
     }
     if (changed) {
       textures->NotifyWritten(begin & 0x1FFFFFFF, size);

@@ -10,6 +10,11 @@
 #include <rex/system/xmemory.h>
 #if defined(__SWITCH__)
 #include <rex/thread.h>
+#include "switch_host.h"
+#include "flight.h"
+
+REXCVAR_DEFINE_BOOL(mw12_readback_worker_core3, false, "MW12",
+                    "Switch startup: prefer core 3 for the resolve writeback worker without pinning it");
 #endif
 
 #include "regs.h"
@@ -153,6 +158,10 @@ void GpuResults::Watch(bool pending, bool poll) {
 void GpuResults::ReadbackWorker() {
 #if defined(__SWITCH__)
   rex::thread::set_current_thread_name("MW12 readback");
+  const bool configured_core3 = REXCVAR_GET(mw12_readback_worker_core3);
+  CorePlacement original;
+  bool placement_requested = false, measure_placement = false;
+  uint32_t batches = 0, samples_on_core3 = 0;
 #endif
   std::unique_lock<std::mutex> lock(readback_mutex_);
   while (true) {
@@ -165,6 +174,28 @@ void GpuResults::ReadbackWorker() {
     readback_busy_ = entry.submission;
     ReadbackOpenChanged();
     lock.unlock();
+#if defined(__SWITCH__)
+    bool requested = configured_core3;
+#if defined(MW12_DEKO3D)
+    requested = flight::TestSetting(requested, flight::TestProfile::Readback);
+#endif
+    if (requested != placement_requested) {
+      placement_requested = requested;
+      if (requested) {
+        measure_placement = PreferFourthCore("readback worker", &original);
+      } else if (measure_placement) {
+        RestoreCorePlacement("readback worker", original);
+        measure_placement = false;
+      }
+      batches = samples_on_core3 = 0;
+    }
+    if (measure_placement && (++batches % 64) == 0) {
+      samples_on_core3 += svcGetCurrentProcessorNumber() == 3;
+      if ((batches % 1024) == 0) {
+        REXLOG_INFO("[cores] readback worker core 3: {}/{} batch-start samples", samples_on_core3, batches / 64);
+      }
+    }
+#endif
     for (auto& op : entry.ops) {
       op();
     }

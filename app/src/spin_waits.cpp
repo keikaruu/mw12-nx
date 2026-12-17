@@ -111,34 +111,7 @@ void SleepMicroseconds(int64_t us) {
 std::atomic<uint32_t> g_limiter_sleeps{0}, g_fence_sleeps{0}, g_job_yields{0}, g_fence_waits{0};
 std::atomic<uint64_t> g_fence_wait_us{0};  // time inside the D3D GPU fence wait (sub_896670E0)
 
-void CountAndReport(std::atomic<uint32_t>& counter) {
-  counter.fetch_add(1, std::memory_order_relaxed);
-  // The clock only every 1024 calls: on the console steady_clock::now() is a clock_gettime, and with the job
-  // wait yielding thousands of times a second it was 17% of the main thread.
-  static std::atomic<uint32_t> calls{0};
-  if ((calls.fetch_add(1, std::memory_order_relaxed) & 1023) != 0) {
-    return;
-  }
-  static std::atomic<int64_t> last_report{0};
-  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  int64_t last = last_report.load(std::memory_order_relaxed);
-  if (now - last >= 5 && last_report.compare_exchange_strong(last, now)) {
-    if (last != 0) {
-      const double secs = double(now - last);
-      REXLOG_INFO("[spin] sleeps instead of spinning: frame limiter {:.0f}/s, GPU fence {:.0f}/s, job wait "
-                  "yields {:.0f}/s | D3D GPU fence waits {:.0f}/s, {:.0f} ms/s",
-                  g_limiter_sleeps.exchange(0) / secs, g_fence_sleeps.exchange(0) / secs,
-                  g_job_yields.exchange(0) / secs, g_fence_waits.exchange(0) / secs,
-                  double(g_fence_wait_us.exchange(0)) / 1e3 / secs);
-    } else {
-      g_limiter_sleeps = 0;
-      g_fence_sleeps = 0;
-      g_job_yields = 0;
-    }
-  }
-}
+void CountAndReport(std::atomic<uint32_t>& counter) {}
 
 }  // namespace
 
@@ -177,6 +150,11 @@ std::atomic<int32_t> g_job_waiters{0};
 thread_local uint64_t t_jobs_seen = 0;
 
 void JobFinished() {
+  // Only wait mode 4 uses this shared sequence. A waiter already enrolled
+  // during a live mode change still needs its notification.
+  if (REXCVAR_GET(mw12_job_wait_mode) != 4 && g_job_waiters.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   g_jobs_finished.fetch_add(1, std::memory_order_release);
   if (g_job_waiters.load(std::memory_order_acquire) > 0) {
     // Under the lock: a waiter that just found no progress is either asleep already or sees the new count.
@@ -361,28 +339,7 @@ void ApplyMixerPlacement() {
 // The D3D GPU fence wait as a whole (its iterations are sub_89663868 above): how long the game's threads wait for
 // the renderer, per second in the [spin] report. The first calls are logged with their arguments.
 REX_HOOK_RAW(sub_896670E0) {
-  const auto start = std::chrono::steady_clock::now();
-  const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32, r5 = ctx.r5.u32, lr = uint32_t(ctx.lr);
-  // MW12 (mw12_flight): main's fence waits (outside job waits, which count whole: main's split stays exclusive).
-  // Wall only: their CPU was 0.09 ms a frame (stage 0, flight_old1) for ~100 svc reads (~50 waits), most of the
-  // recorder's 0.33-0.42 fps cost; main_fence_cpu stays 0 and main_own_cpu carries it.
-  const bool flight = t_is_main && g_fl_wait_depth == 0 && FlightOn();
-  {
-    rex::trace::Span span(rex::trace::kFenceWait, lr, r4);
-    __imp__sub_896670E0(ctx, base);
-  }
-  const auto took = std::chrono::steady_clock::now() - start;
-  if (flight) {
-    g_fl_main.fence_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count());
-    ++g_fl_main.fences;
-  }
-  const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(took).count());
-  g_fence_waits.fetch_add(1, std::memory_order_relaxed);
-  g_fence_wait_us.fetch_add(us, std::memory_order_relaxed);
-  static std::atomic<uint32_t> logged{0};
-  if (us > 1000 && logged.fetch_add(1, std::memory_order_relaxed) < 12) {
-    REXLOG_INFO("[spin] D3D fence wait {} us: r3 {:08X} r4 {:08X} r5 {:08X} lr {:08X}", us, r3, r4, r5, lr);
-  }
+  __imp__sub_896670E0(ctx, base);
 }
 
 // Frame timeline spans (frame_trace.h) on the game's frame limiter, its job waits and its job runs.

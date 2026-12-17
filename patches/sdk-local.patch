@@ -8361,10 +8361,10 @@ index 0000000000000000000000000000000000000000..aaf3a31f55e03b6126f16fca34e0f205
 +}  // namespace rex::platform
 diff --git a/src/core/exception_handler_switch.cpp b/src/core/exception_handler_switch.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e26bf3f65448d843591a54e6adaff3e11b2e61bd
+index 0000000000000000000000000000000000000000..09b46fa528797934a6d53c7e29373ea798eca321
 --- /dev/null
 +++ b/src/core/exception_handler_switch.cpp
-@@ -0,0 +1,1050 @@
+@@ -0,0 +1,977 @@
 +/**
 + * @file        rex/core/exception_handler_switch.cpp
 + * @brief       ExceptionHandler for Horizon, on top of a single __libnx_exception_handler
@@ -8838,80 +8838,7 @@ index 0000000000000000000000000000000000000000..e26bf3f65448d843591a54e6adaff3e1
 +}  // namespace
 +
 +extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx,
-+                                  uint64_t stack, uint64_t pc) {
-+  // A second fault while the first is being written (on this thread or another)
-+  // does not write: the first one is what explains what happened.
-+  static std::atomic_flag busy = ATOMIC_FLAG_INIT;
-+  if (busy.test_and_set()) {
-+    return;
-+  }
-+  static CrashBuf b;
-+  b.len = 0;
-+
-+  const uint64_t base = reinterpret_cast<uint64_t>(&_start);
-+  uint64_t text_lo = base, text_hi = base;
-+  MemoryInfo mi;
-+  if (QueryReadable(base, 4, &mi)) {
-+    text_lo = mi.addr;
-+    text_hi = mi.addr + mi.size;
-+  }
-+  u64 tid = 0;
-+  svcGetThreadId(&tid, CUR_THREAD_HANDLE);
-+
-+  Append(b, "==== %s ====\n", reason ? reason : "?");
-+  Append(b, "thread %" PRIu64 ", image 0x%016" PRIx64 " (code up to 0x%016" PRIx64 ")\n", tid,
-+         base, text_hi);
-+  Append(b, "pc 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", pc, pc - base);
-+
-+  if (ctx) {
-+    const uint32_t esr = ctx->esr;
-+    Append(b, "lr 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", ctx->lr.x, ctx->lr.x - base);
-+    Append(b, "esr 0x%08x (EC 0x%02x)  far 0x%016" PRIx64 "  error_desc 0x%x  pstate 0x%08x\n",
-+           esr, esr >> 26, ctx->far.x, ctx->error_desc, ctx->pstate);
-+    if (QueryReadable(pc, 4, &mi) && (mi.perm & Perm_X)) {
-+      Append(b, "instruction 0x%08x\n", *reinterpret_cast<const uint32_t*>(pc));
-+    }
-+    MemoryInfo fm;
-+    u32 page_info = 0;
-+    if (R_SUCCEEDED(svcQueryMemory(&fm, &page_info, ctx->far.x))) {
-+      Append(b,
-+             "far in region 0x%016" PRIx64 "+0x%" PRIx64 " type 0x%x permissions 0x%x\n",
-+             fm.addr, fm.size, fm.type, fm.perm);
-+    }
-+    const uint64_t gm = reinterpret_cast<uint64_t>(RexGmBase());
-+    if (gm && ctx->far.x >= gm && ctx->far.x < gm + RexGmSize()) {
-+      Append(b, "far inside guest memory: 0x%08" PRIx64 "\n", ctx->far.x - gm);
-+    }
-+    for (int i = 0; i < 29; ++i) {
-+      Append(b, "x%-2d 0x%016" PRIx64 "%s", i, ctx->cpu_gprs[i].x, (i % 3 == 2) ? "\n" : "  ");
-+    }
-+    Append(b, "fp  0x%016" PRIx64 "  sp  0x%016" PRIx64 "\n", ctx->fp.x, ctx->sp.x);
-+  }
-+
-+  // Frame chain: the ELF keeps x29 as the frame pointer (the Atmosphere report of
-+  // the first abort walked it completely). More reliable than the scan below,
-+  // which remains as a fallback for when the chain breaks.
-+  Append(b, "frame chain:\n");
-+  uint64_t frame = ctx ? ctx->fp.x : stack;
-+  for (int i = 0; i < 40 && (frame & 7) == 0 && QueryReadable(frame, 16, &mi); ++i) {
-+    const uint64_t next = reinterpret_cast<const uint64_t*>(frame)[0];
-+    const uint64_t ret = reinterpret_cast<const uint64_t*>(frame)[1];
-+    if (ret >= text_lo && ret < text_hi) {
-+      Append(b, "  #%02d image+0x%" PRIx64 "\n", i, ret - base);
-+    } else {
-+      Append(b, "  #%02d 0x%016" PRIx64 "\n", i, ret);
-+    }
-+    if (next <= frame) {
-+      break;
-+    }
-+    frame = next;
-+  }
-+
-+  ScanStack(b, ctx ? ctx->sp.x : stack, base, text_lo, text_hi);
-+  Append(b, "\n");
-+  WriteCrashFile(b.data, b.len);
-+  busy.clear();
-+}
++                                  uint64_t stack, uint64_t pc) {}
 +
 +namespace rex::arch {
 +
@@ -11003,7 +10930,7 @@ index 0000000000000000000000000000000000000000..66e91bdc700bda9ec24f49fe5080faa9
 +
 +#endif /* __SWITCH__ */
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
-index 1645848c3e14dbfe99db458bc5c8b4d46d041b1b..bf1969f5003260ed34c37cd5645f7d22ebaac4e2 100644
+index 1645848c3e14dbfe99db458bc5c8b4d46d041b1b..ceca94a69613d6bbf138d2f8808c5c6de8fb9e14 100644
 --- a/src/core/logging.cpp
 +++ b/src/core/logging.cpp
 @@ -17,7 +17,16 @@
@@ -11191,10 +11118,17 @@ index 1645848c3e14dbfe99db458bc5c8b4d46d041b1b..bf1969f5003260ed34c37cd5645f7d22
        if (g_config.category_levels.count(entry.name))
          entry.has_explicit_level = true;
      }
-@@ -225,16 +352,47 @@ void InitLogging(const LogConfig& config) {
-                                           : std::filesystem::path(config.log_dir);
-     resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
-   }
+@@ -218,23 +345,47 @@ void InitLogging(const LogConfig& config) {
+ 
+   // File sink (rotating) with sequential naming fallback
+   std::string resolved_path;
+-  if (config.log_file) {
+-    resolved_path = config.log_file;
+-  } else if (!config.app_name.empty()) {
+-    auto log_dir = config.log_dir.empty() ? std::filesystem::current_path() / "logs"
+-                                          : std::filesystem::path(config.log_dir);
+-    resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+-  }
 +#if REX_PLATFORM_SWITCH
 +  if (!resolved_path.empty() && REXCVAR_GET(log_flush_every_line)) {
 +    auto sink = std::make_shared<SyncedFileSink>(resolved_path);
@@ -11240,7 +11174,7 @@ index 1645848c3e14dbfe99db458bc5c8b4d46d041b1b..bf1969f5003260ed34c37cd5645f7d22
  
    // Rebuild all loggers with new sinks
    for (auto& entry : g_registry) {
-@@ -278,7 +436,8 @@ void ShutdownLogging() {
+@@ -278,7 +429,8 @@ void ShutdownLogging() {
      if (entry.logger)
        entry.logger->flush();
  
@@ -11250,7 +11184,7 @@ index 1645848c3e14dbfe99db458bc5c8b4d46d041b1b..bf1969f5003260ed34c37cd5645f7d22
    g_registry.clear();
    g_console_sink.reset();
    g_file_sink.reset();
-@@ -562,3 +721,63 @@ std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
+@@ -562,3 +714,63 @@ std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
  }
  
  }  // namespace rex
@@ -28788,10 +28722,10 @@ index 0000000000000000000000000000000000000000..b681a56b9da48f721d3f667424f3de75
 +#endif  // REX_PLATFORM_SWITCH
 diff --git a/src/ui/switch_crash_hooks.c b/src/ui/switch_crash_hooks.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..2efcae5292dd94be297b9e683713821ca44da54a
+index 0000000000000000000000000000000000000000..8607b3f1c896a4aa057c81020e28000ed166f508
 --- /dev/null
 +++ b/src/ui/switch_crash_hooks.c
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,90 @@
 +/*
 + * Silent deaths on Switch: abort(), exit() and whatever goes to stderr.
 + *
@@ -28880,22 +28814,6 @@ index 0000000000000000000000000000000000000000..2efcae5292dd94be297b9e683713821c
 + */
 +__attribute__((constructor(101)))
 +static void RexSwitchCrashHooksInit(void) {
-+    RexSwitchInitLogDir();
-+    char ruta[FS_MAX_PATH];
-+    snprintf(ruta, sizeof(ruta), "%srex_stderr.log", g_rex_log_dir);
-+    /* The previous boot's stderr kept as rex_stderr.1.log: a Rust panic (NAK) or an abort message lands only there,
-+     * and the next boot used to overwrite it before anyone could read it. */
-+    char anterior[FS_MAX_PATH];
-+    snprintf(anterior, sizeof(anterior), "%srex_stderr.1.log", g_rex_log_dir);
-+    remove(anterior);
-+    rename(ruta, anterior);
-+    if (freopen(ruta, "w", stderr)) {
-+        setvbuf(stderr, NULL, _IONBF, 0);
-+    }
-+    /* Every log describes this boot only: the crash report is appended to by the crash
-+     * writer, so the previous boot's one is removed here (mw12.log rotates on open). */
-+    snprintf(ruta, sizeof(ruta), "%srex_crash.log", g_rex_log_dir);
-+    remove(ruta);
 +    atexit(RexSwitchExitHook);
 +}
 diff --git a/src/ui/switch_debug_server.cpp b/src/ui/switch_debug_server.cpp
@@ -29899,10 +29817,10 @@ index 0000000000000000000000000000000000000000..ec2ce4352f4f9c6d4f9e32e9a90a71fe
 +}
 diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed48efb600
+index 0000000000000000000000000000000000000000..091c8fccfca8dc18050ef4b7bcf4be1e9baa3288
 --- /dev/null
 +++ b/src/ui/switch_perf.cpp
-@@ -0,0 +1,1403 @@
+@@ -0,0 +1,1205 @@
 +/**
 + * @file        switch_perf.cpp
 + * @brief       Performance measurement on the console, without a debugger
@@ -30929,166 +30847,18 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +}
 +
 +void ProfilerMain(void*) {
-+  const u64 tick_freq = armGetSystemTickFreq();
-+
-+  /*
-+   * The overlay first, without waiting for kStartDelayNs. Those 8 seconds are for stack sampling and
-+   * the first report (which read the SD and pause threads), not for this: publishing FPS and
-+   * resolution is a few bytes in shared memory, and it has to show already at the Most Wanted logo.
-+   * During warm-up the tick keeps running every second, so attaching the block is also retried if
-+   * SaltyNX is slow.
-+   */
 +  TicOverlay overlay;
-+  const u64 inicio = armGetSystemTick();
-+  overlay.Arrancar(inicio);
-+  const u64 calentamiento = (kStartDelayNs / 1000000ULL) * tick_freq / 1000ULL;
-+  while (armGetSystemTick() - inicio < calentamiento) {
++  const u64 frequency = armGetSystemTickFreq();
++  overlay.Arrancar(armGetSystemTick());
++  for (;;) {
 +    __real_svcSleepThread(kPassiveIntervalNs);
-+    overlay.Paso(armGetSystemTick(), tick_freq, false);
-+  }
-+
-+  // switch_profiler = false (rex_app.cpp, read long before the warm-up ends): no reports, no thread
-+  // snapshots, nothing that pauses threads or takes the guest memory lock.
-+  if (!g_profiler_enabled.load(std::memory_order_relaxed)) {
-+    return;
-+  }
-+
-+  // Invasive sampling is only enabled explicitly, for diagnostics.
-+  // The normal mode keeps FPS, CPU and counters, without stopping the game.
-+  bool sample_stacks = false;
-+  if (FILE* flag = std::fopen(StackFlagPath().c_str(), "r")) {
-+    sample_stacks = true;
-+    std::fclose(flag);
-+  }
-+
-+  u64 counters_last[kCounterCount]{};
-+  for (unsigned i = 0; i < kCounterCount; ++i) {
-+    counters_last[i] = g_counters[i].load(std::memory_order_relaxed);
-+  }
-+  if (FILE* f = std::fopen(ReportPath().c_str(), "w")) {
-+    std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n\n", g_base,
-+                 g_text_hi);
-+    std::fprintf(f, "Stack sampling: %s\n", sample_stacks ? "on (1 ms)" : "off");
-+    std::fclose(f);
-+  }
-+
-+  // The console overlays read from SaltyNX's shared memory. That is already running from second
-+  // zero (see the warm-up loop above); only the normal loop continues here.
-+
-+  // A short first report just to set the starting CPU time.
-+  u64 report_start = armGetSystemTick();
-+  Report(1, tick_freq, counters_last, "startup");
-+  report_start = armGetSystemTick();
-+
-+  size_t rr = 0;
-+  size_t mode_index = 0;
-+  while (true) {
-+    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
-+
-+    const char* only = SampleOnlyName(g_sample_only.load(std::memory_order_relaxed));
-+    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
-+      const size_t idx = rr;
-+      rr = (rr + 1) % kMaxThreads;
-+      Slot& s = g_slots[idx];
-+      const u32 h = s.handle.load();
-+      if (!h || !s.busy) {
-+        continue;
-+      }
-+      if (only && std::strncmp(s.name, only, std::strlen(only)) != 0) {
-+        continue;
-+      }
-+      if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
-+        break;
-+      }
-+      ThreadContext ctx;
-+      const Result rc = svcGetThreadContext3(&ctx, h);
-+      if (R_SUCCEEDED(rc) && g_sample_count < kMaxSamples) {
-+        Sample& out = g_samples[g_sample_count++];
-+        out = {};
-+        out.pc = ctx.pc.x;
-+        out.lr = ctx.lr;
-+        out.slot = static_cast<u16>(idx);
-+        out.tick = armGetSystemTick();
-+        // The stack, with the thread still paused: it is our own memory and
-+        // there are no locks. Only frames within the region of its sp.
-+        MemoryInfo smi;
-+        u32 spi = 0;
-+        if (R_SUCCEEDED(svcQueryMemory(&smi, &spi, ctx.sp)) && (smi.perm & Perm_R)) {
-+          const u64 lo = smi.addr, hi = smi.addr + smi.size;
-+          u64 fp = ctx.fp;
-+          for (size_t k = 0; k < kFrames && fp >= lo && fp + 16 <= hi && (fp & 7) == 0; ++k) {
-+            out.frames[k] = reinterpret_cast<const u64*>(fp)[1];
-+            const u64 next = reinterpret_cast<const u64*>(fp)[0];
-+            if (next <= fp) {
-+              break;
-+            }
-+            fp = next;
-+          }
-+        }
-+      }
-+      svcSetThreadActivity(h, ThreadActivity_Runnable);
-+      break;
-+    }
-+
-+    const u64 now = armGetSystemTick();
-+    // Freeze detector: no present for 400 ms, 1.2 s and 3 s -> a thread snapshot each, appended to rex_freeze.log
-+    // (which guest function every thread sits in during the freeze). After the first 600 presents (past the
-+    // loading screens of the start), at most 90 snapshots a run.
-+    {
-+      static u64 freeze_present = 0;
-+      static u32 freeze_shots = 0, freeze_total = 0;
-+      constexpr u64 kAtMs[] = {400, 1200, 3000};
-+      const u64 last = g_last_present.load(std::memory_order_relaxed);
-+      if (last && g_present_count.load(std::memory_order_relaxed) > 600 && now > last) {
-+        if (last != freeze_present) {
-+          freeze_present = last;
-+          freeze_shots = 0;
-+        }
-+        const u64 age_ms = (now - last) * 1000 / tick_freq;
-+        if (freeze_shots < 3 && freeze_total < 90 && age_ms >= kAtMs[freeze_shots]) {
-+          HangSnapshot((now - inicio) / tick_freq, "rex_freeze.log", age_ms);
-+          ++freeze_shots;
-+          ++freeze_total;
-+        }
-+      }
-+    }
-+    // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
-+    overlay.Paso(now, tick_freq, true);
-+    if (now - report_start >= kReportSeconds * tick_freq) {
-+      HangSnapshot((now - inicio) / tick_freq);
-+      Report(now - report_start, tick_freq, counters_last,
-+             g_period_label ? g_period_label : kModes[mode_index].name);
-+      if (const RexPerfPeriodHook hook = g_period_hook.load(std::memory_order_acquire)) {
-+        g_period_label = hook();
-+      }
-+      if (g_ab_activas.load(std::memory_order_relaxed)) {
-+        mode_index = (mode_index + 1) % kModeCount;
-+        g_skip_mask.store(kModes[mode_index].mask, std::memory_order_relaxed);
-+        if (mode_index == 0) {
-+          // Full cycle: it turns itself off and the game looks right again.
-+          g_ab_activas.store(false, std::memory_order_relaxed);
-+        }
-+      }
-+      report_start = armGetSystemTick();
-+    }
++    overlay.Paso(armGetSystemTick(), frequency, false);
 +  }
 +}
 +
 +/* Priority 102: after switch_crash_hooks.c, before the SDK. */
 +__attribute__((constructor(102))) void StartProfiler() {
-+  g_base = reinterpret_cast<u64>(&_start);
-+  MemoryInfo mi;
-+  u32 page_info = 0;
-+  if (R_SUCCEEDED(svcQueryMemory(&mi, &page_info, g_base))) {
-+    g_text_lo = mi.addr;
-+    g_text_hi = mi.addr + mi.size;
-+  }
-+  Register(envGetMainThreadHandle());
-+  std::strncpy(g_slots[0].name, "main (interfaz)", sizeof(g_slots[0].name) - 1);
-+  // 0x2A: above everything in the game (audio runs at 0x2B), so the samples
-+  // are taken on time. It sleeps almost all the time.
-+  if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x10000, 0x2A,
-+                                      -2))) {
++  if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x10000, 0x3B, -2))) {
 +    threadStart(&g_thread);
 +  }
 +}
@@ -31097,15 +30867,12 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +
 +extern "C" {
 +
-+void RexSwitchPerfSetEnabled(bool enabled) {
-+  g_profiler_enabled.store(enabled, std::memory_order_relaxed);
-+}
++void RexSwitchPerfSetEnabled(bool enabled) {}
 +
 +Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
 +                           size_t stack_sz, int prio, int cpuid) {
 +  const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
 +  if (R_SUCCEEDED(rc) && t) {
-+    Register(t->handle);
 +    RexSwitchKeepOffAudioCore(t->handle);  // switch_audio_core: the audio threads move there themselves
 +    RexSwitchKeepOffSystemCore(t->handle);  // switch_system_core: above priority 0x3B
 +  }
@@ -31113,54 +30880,39 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +}
 +
 +Result __wrap_threadClose(Thread* t) {
-+  if (t) {
-+    Unregister(t->handle);
-+  }
 +  return __real_threadClose(t);
 +}
 +
 +/* libnx calls that cost IPC or walk memory. See g_llamadas. */
 +Result __wrap_nvFenceWait(NvFence* f, s32 timeout_us) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_nvFenceWait(f, timeout_us);
-+  Anotar(timeout_us == 0 ? kFenceConsulta : kFenceEspera, desde);
 +  return rc;
 +}
 +
 +Result __wrap_nvGpuChannelKickoff(NvGpuChannel* c) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_nvGpuChannelKickoff(c);
-+  Anotar(kKickoff, desde);
 +  return rc;
 +}
 +
 +Result __wrap_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind kind, bool is_cpu_cacheable) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_nvMapCreate(m, cpu_addr, size, align, kind, is_cpu_cacheable);
-+  Anotar(is_cpu_cacheable ? kNvMapCacheada : kNvMapSinCache, desde, size);
 +  return rc;
 +}
 +
 +Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
-+  Anotar(kReservaDireccion, desde, size);
 +  return rc;
 +}
 +
 +Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nvmap_handle, u32 page_size,
 +                                             u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_nvioctlNvhostAsGpu_MapBufferEx(fd, flags, kind, nvmap_handle, page_size, buffer_offset,
 +                                                          mapping_size, input_offset, offset);
-+  Anotar(kMapeoGpu, desde, mapping_size);
 +  return rc;
 +}
 +
 +void __wrap_armDCacheClean(void* addr, size_t size) {
-+  const u64 desde = armGetSystemTick();
 +  __real_armDCacheClean(addr, size);
-+  Anotar(kCacheClean, desde, size);
 +}
 +
 +/*
@@ -31179,28 +30931,22 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +std::atomic<unsigned> g_intervalo_swap{0};
 +
 +Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence) {
-+  const u64 desde = armGetSystemTick();
 +  const unsigned pedido = g_intervalo_swap.load(std::memory_order_relaxed);
 +  if (pedido != 0 && nw != nullptr && nw->swap_interval != pedido) {
 +    nwindowSetSwapInterval(nw, pedido);
 +  }
 +  const Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
-+  Anotar(kQueueBuffer, desde);
 +  return rc;
 +}
 +
 +Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 format, u32 usage, s32* buf,
 +                              NvMultiFence* fence) {
-+  const u64 desde = armGetSystemTick();
 +  const Result rc = __real_bqDequeueBuffer(b, async, width, height, format, usage, buf, fence);
-+  Anotar(kDequeueBuffer, desde);
 +  return rc;
 +}
 +
 +void __wrap_svcSleepThread(s64 nano) {
-+  const u64 desde = armGetSystemTick();
 +  __real_svcSleepThread(nano);
-+  Anotar(nano == 0 ? kSleep0 : nano < 0 ? kSleepCeder : nano <= 1000000 ? kSleepCorto : kSleepLargo, desde);
 +}
 +
 +/*
@@ -31210,12 +30956,7 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 + * (1600 or more, 1280-1599, 640-1279, 256-639, under 256).
 + */
 +// A long frame, in armGetSystemTick ticks (see VentanaTiron).
-+void RexSwitchPerfTiron(u64 inicio, u64 fin) {
-+  const u32 i = g_num_tirones.fetch_add(1);
-+  if (i < kMaxTirones) {
-+    g_tirones[i] = {inicio, fin};
-+  }
-+}
++void RexSwitchPerfTiron(u64 inicio, u64 fin) {}
 +
 +void RexSwitchPerfResolution(unsigned ancho, unsigned alto) {
 +  g_resolucion.store(((ancho & 0xFFFF) << 16) | (alto & 0xFFFF), std::memory_order_relaxed);
@@ -31227,18 +30968,10 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +}
 +
 +void RexSwitchPerfCount(unsigned id) {
-+  if (id < kCounterCount) {
-+    g_counters[id].fetch_add(1, std::memory_order_relaxed);
-+  }
-+  if (id == 0) {
-+    g_last_present.store(armGetSystemTick(), std::memory_order_relaxed);
-+    g_present_count.fetch_add(1, std::memory_order_relaxed);
-+    // Counter 0 is presents. The console overlay clears the "alive" mark and the resolution mark and
-+    // only waits 100 ms, so it has to be answered on every frame, not once per second. It is writing a
-+    // few bytes to shared memory.
-+    const uint32_t res = g_resolucion.load(std::memory_order_relaxed);
-+    rex::ui::switch_saltynx::Latir(res >> 16, res & 0xFFFF);
-+  }
++  if (id != 0) return;
++  g_counters[0].fetch_add(1, std::memory_order_relaxed);
++  const uint32_t resolution = g_resolucion.load(std::memory_order_relaxed);
++  rex::ui::switch_saltynx::Latir(resolution >> 16, resolution & 0xFFFF);
 +}
 +
 +/*
@@ -31249,21 +30982,10 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 + * chunks committed on touch, 18 chunks mapped into a view on touch,
 + * 21 clipped audio samples, 22 audio buffers with a peak of 0.98 or more.
 + */
-+void RexSwitchPerfAdd(unsigned id, u64 value) {
-+  if (id < kCounterCount) {
-+    g_counters[id].fetch_add(value, std::memory_order_relaxed);
-+  }
-+}
++void RexSwitchPerfAdd(unsigned id, u64 value) {}
 +
 +/* max counter (23 = audio mix peak in ten-thousandths; the report resets it to 0). */
-+void RexSwitchPerfMax(unsigned id, u64 value) {
-+  if (id >= kCounterCount) {
-+    return;
-+  }
-+  u64 actual = g_counters[id].load(std::memory_order_relaxed);
-+  while (value > actual && !g_counters[id].compare_exchange_weak(actual, value, std::memory_order_relaxed)) {
-+  }
-+}
++void RexSwitchPerfMax(unsigned id, u64 value) {}
 +
 +/*
 + * Bits: 1 draws, 2 transfers, 4 resolves, 8 texture loads,
@@ -31274,9 +30996,7 @@ index 0000000000000000000000000000000000000000..3e38604e7d1d9d480c93424cd93761ed
 +}
 +
 +// switch_perf_sample_only (frame_trace.cpp passes the cvar along once a frame).
-+void RexSwitchPerfSetSampleOnly(int32_t which) {
-+  g_sample_only.store(which, std::memory_order_relaxed);
-+}
++void RexSwitchPerfSetSampleOnly(int32_t which) {}
 +
 +// The name a thread was given (pthread_setname_np), or nullptr (frame_trace.cpp labels its threads with it).
 +const char* RexSwitchPerfThreadName(u32 handle) {

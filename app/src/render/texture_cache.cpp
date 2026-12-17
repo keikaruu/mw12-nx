@@ -179,7 +179,7 @@ void TextureCache::Stamp(const std::vector<uint32_t>& pages) {
 
 void TextureCache::CountFaults(uint32_t first_page, uint32_t last_page) {
   watch_faults_.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t frame = frame_.load(std::memory_order_relaxed) & 0xFFFFFF;
+  const uint32_t frame = poll_frame_.load(std::memory_order_relaxed) & 0xFFFFFF;
   for (uint32_t page = first_page; page <= last_page; ++page) {
     const uint32_t record = page_faults_[page].load(std::memory_order_relaxed);
     const uint32_t count =
@@ -282,19 +282,44 @@ void TextureCache::RelievePressure(uint32_t min_age) {
 
 size_t TextureCache::EvictUnused(uint32_t min_age, size_t max_count) {
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
-  std::vector<std::pair<uint32_t, uint64_t>> old;  // last_used, key
-  for (const auto& [key, texture] : textures_) {
-    // Streaming ones too (a video's planes once it ended: they would keep their pages out of the hot ones).
-    if (texture.image && frame - texture.last_used > min_age) {
-      old.emplace_back(texture.last_used, key);
+  using Candidate=std::pair<uint32_t,uint64_t>;
+  Candidate local[16];
+  std::vector<Candidate> pressure;
+  const bool incremental=max_count==16;
+  size_t count=0;
+  if(incremental){
+    const size_t n=textures_.bucket_count(), part=sweep_quarter_;
+    sweep_quarter_=(part+1)%4;
+    for(size_t bucket=n*part/4;bucket<n*(part+1)/4;++bucket){
+      for(auto it=textures_.begin(bucket);it!=textures_.end(bucket);++it){
+        const Texture& tex=it->second;
+        if(!tex.image || frame-tex.last_used<=min_age)continue;
+        Candidate entry{tex.last_used,it->first};
+        if(count==16){
+          if(!(entry<local[0]))continue;
+          std::pop_heap(local,local+count);--count;
+        }
+        local[count++]=entry;
+        std::push_heap(local,local+count);
+      }
     }
+    std::sort_heap(local,local+count);
+  }else{
+    for(const auto& [key,texture]:textures_)
+      if(texture.image && frame-texture.last_used>min_age)pressure.emplace_back(texture.last_used,key);
+    count=std::min(max_count,pressure.size());
+    std::partial_sort(pressure.begin(),pressure.begin()+count,pressure.end());
   }
-  if (old.empty()) {
-    return 0;
-  }
-  const size_t count = std::min(max_count, old.size());
-  std::partial_sort(old.begin(), old.begin() + ptrdiff_t(count), old.end());
+  if(!count)return 0;
+  const Candidate* old=incremental?local:pressure.data();
   std::unordered_set<const Texture*> gone;
+  const Texture* released[16]{};
+  uint64_t filter=0;
+  auto bit=[](const Texture* p){return uint64_t(1)<<((reinterpret_cast<uintptr_t>(p)>>4)&63);};
+  auto removed=[&](const Texture* p){
+    if(!incremental)return gone.count(p)!=0;
+    return (filter&bit(p)) && std::find(released,released+count,p)!=released+count;
+  };
   for (size_t i = 0; i < count; ++i) {
     auto it = textures_.find(old[i].second);
     Texture& texture = it->second;
@@ -307,15 +332,15 @@ size_t TextureCache::EvictUnused(uint32_t min_age, size_t max_count) {
     if (texture.streaming) {
       SetDynamicPages(texture, false);
     }
-    gone.insert(&texture);
+    if(incremental){released[i]=&texture;filter|=bit(&texture);}else gone.insert(&texture);
     Release(texture);
     textures_.erase(it);
   }
   // Remembered bindings of these textures go; the draws' memo follows gpu_epoch_.
   for (size_t i = 0; i < (size_t(1) << kBindingCacheBits); ++i) {
-    if (binding_cache_[i].valid && gone.count(binding_cache_[i].texture)) binding_cache_[i].valid = false;
+    if (binding_cache_[i].valid && removed(binding_cache_[i].texture)) binding_cache_[i].valid = false;
   }
-  if (gone.count(last_texture_)) last_texture_ = nullptr;
+  if (removed(last_texture_)) last_texture_ = nullptr;
   old_textures_.clear();
   ++gpu_epoch_;
   evicted_ += count;
@@ -366,7 +391,7 @@ inline uint64_t ProbeTicks() {
 }  // namespace
 
 void TextureCache::PollHotPages(uint32_t frame, bool enabled) {
-  frame_.store(frame, std::memory_order_relaxed);
+  poll_frame_.store(frame, std::memory_order_relaxed);
   if (!enabled) {
     return;
   }

@@ -56,7 +56,7 @@ class ShaderLibrary {
   // The float constants a run-time microcode (guest byte order) reads, literals included: [first, end), the whole
   // 256 when one is addressed relatively.
   static void MicrocodeConstantRange(const uint32_t* guest_code, uint32_t dword_count, uint32_t& first,
-                                     uint32_t& end);
+                                     uint32_t& end, uint32_t& gap_begin, uint32_t& gap_end, uint64_t& skip);
   static void VertexFetches(const Shader& shader, const uint32_t* guest_code, uint32_t dword_count,
                             std::vector<VertexFetch>& out);
 

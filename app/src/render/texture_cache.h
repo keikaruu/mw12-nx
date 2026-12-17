@@ -266,8 +266,16 @@ class TextureCache {
   void Watch(uint32_t physical, uint32_t length);
   // The ring thread, once a frame: hot pages that changed since the last look are stamped written, as a watched
   // write would have done (a texture there may be a frame late); pages unchanged for long are watched again.
-  // The frame number is kept for the textures' last use (DropOldWatches) whether hot pages are on or not.
   void PollHotPages(uint32_t frame, bool enabled);
+  void SetLightTable(uint32_t base, const uint8_t* bytes) {
+    light_table_base_ = base;
+    std::memcpy(light_table_, bytes, sizeof(light_table_));
+    NotifyWritten(base, sizeof(light_table_));
+    ++resolve_epoch_;
+  }
+  void ClearLightTable() { light_table_base_ = 0; }
+  // Advance only in command order. The ring may already be polling a later frame.
+  void SetRecordFrame(uint32_t frame) { frame_.store(frame, std::memory_order_relaxed); }
   // Watches dropped (guest physical range), without counting them as faults: the pages read as written.
   void DropWatches(uint32_t physical, uint32_t length);
   // The watches of textures not bound for more than min_age frames dropped, the oldest first, at most max_count
@@ -368,6 +376,7 @@ class TextureCache {
   // Textures loaded from memory and not bound for min_age frames are released (their images to image_pool_, their
   // watches dropped): the cache only grew before, every texture streamed in while driving kept its image for good
   // and the next ones needed new images. Bindings remembered for them are forgotten. Record thread.
+  size_t sweep_quarter_ = 0;
   size_t EvictUnused(uint32_t min_age, size_t max_count);
   // Diagnostics (mw12_zero_texture_check): textures read from all-zero memory whose memory holds data now and that
   // are not due a reload (a CPU write the watches / hot pages missed) are logged, each once. Record thread.
@@ -450,6 +459,9 @@ class TextureCache {
   }
  private:
   std::vector<uint32_t> new_hot_;  // found hot since the last poll (hot_mutex_)
+  uint32_t light_table_base_ = 0;
+  alignas(16) uint8_t light_table_[1024];
+  std::atomic<uint32_t> poll_frame_{0};
   std::atomic<uint32_t> frame_{0};
   std::atomic<bool> hot_enabled_{false};  // set by the first poll (mw12_hot_pages)
   std::atomic<uint64_t> watch_faults_{0}, hot_count_{0}, hot_changes_{0};

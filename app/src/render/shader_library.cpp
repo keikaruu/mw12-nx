@@ -86,7 +86,7 @@ uint32_t TextureSlots(const std::vector<uint32_t>& code) {
 // [first, end), and whether one is addressed through a0 / aL (then the array it indexes, in the constant table,
 // bounds what it reads). The translated shader reads exactly these (XenosRecomp names each register an
 // instruction reads).
-void ConstantRange(const std::vector<uint32_t>& code, uint32_t& first, uint32_t& end, bool& relative_any) {
+void ConstantRange(const std::vector<uint32_t>& code, uint32_t& first, uint32_t& end, bool& relative_any, bool* occupied = nullptr) {
   // Operands each vector opcode reads (the SDK's kAluVectorOpcodeInfos).
   static constexpr uint8_t kVectorOperands[32] = {2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 3, 3, 3, 3, 2,
                                                   2, 3, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0};
@@ -116,7 +116,13 @@ void ConstantRange(const std::vector<uint32_t>& code, uint32_t& first, uint32_t&
         // operand is a temporary (src1 31, src2 30, src3 29); word 0 bits 26-31 the scalar opcode.
         const uint32_t w0 = code[at], w1 = code[at + 1], w2 = code[at + 2];
         const bool relative = (w1 >> 30) != 0;
+        if (occupied) {
+          if (relative) std::fill_n(occupied,256,true);
+          for(unsigned j=0;j<3;++j) if (!(w2 & (1u<<(31-j))))
+            occupied[(w2>>(16-8*j))&255]=true;
+        }
         const auto use = [&](uint32_t reg) {
+          if(occupied) occupied[reg]=true;
           first = std::min(first, reg);
           end = std::max(end, reg + 1);
           relative_any |= relative;
@@ -288,14 +294,41 @@ const ShaderLibrary::Shader* ShaderLibrary::Find(uint32_t type, const uint32_t* 
 }
 
 void ShaderLibrary::MicrocodeConstantRange(const uint32_t* guest_code, uint32_t dword_count, uint32_t& first,
-                                           uint32_t& end) {
+                                           uint32_t& end, uint32_t& gap_begin, uint32_t& gap_end, uint64_t& skip) {
   std::vector<uint32_t> code(dword_count);
   for (uint32_t i = 0; i < dword_count; ++i) {
     code[i] = __builtin_bswap32(guest_code[i]);
   }
   bool relative = false;
   first = end = 0;
-  ConstantRange(code, first, end, relative);
+  bool occupied[256]{};
+  ConstantRange(code, first, end, relative, occupied);
+  skip=0;
+  if(!relative && first<end && end<=256 && code.size()%3==0){
+    // Retain the three largest interior holes, each >=128 bytes.
+    uint32_t widths[3]{};uint64_t masks[3]{};
+    for(uint32_t pos=first;pos<end;){
+      if(occupied[pos]){++pos;continue;}
+      uint32_t lo=pos;
+      while(pos<end && !occupied[pos])++pos;
+      lo=(lo+3)/4;uint32_t hi=pos/4;
+      if(hi<lo+2)continue;
+      unsigned j=0;for(unsigned k=1;k<3;k++)if(widths[k]<widths[j])j=k;
+      if(hi-lo>widths[j]){widths[j]=hi-lo;masks[j]=(UINT64_MAX<<lo)&(UINT64_MAX>>(64-hi));}
+    }
+    skip=masks[0]|masks[1]|masks[2];
+  }
+  gap_begin=gap_end=0;
+  if (!relative && first < end && end <= 256 && code.size()%3==0) {
+    for(uint32_t pos=first;pos<end;){
+      if(occupied[pos]){++pos;continue;}
+      uint32_t lo=pos;
+      while(pos<end && !occupied[pos])++pos;
+      lo=(lo+3u)&~3u;
+      uint32_t hi=pos&~3u;
+      if(hi>=lo+32 && hi-lo>gap_end-gap_begin){gap_begin=lo;gap_end=hi;}
+    }
+  }
   if (relative || code.empty()) {
     first = 0;
     end = 256;

@@ -1359,7 +1359,25 @@ void XenosNirTranslator::ProcessTextureFetchInstruction(const ParsedTextureFetch
     } else {
       op = nir_texop_tex;
     }
-    value = nir_build_tex_struct(b(), op, t);
+    // Explicit mip selection for the planar reflection only. Leave puddle mask, AO and cubemaps intact.
+    const bool road = key_.road_planar && is_pixel_shader() && slot == 12 &&
+        dimension == xenos::FetchOpDimension::k2D && op == nir_texop_txl && instr.attributes.use_register_lod;
+    if (road && key_.road_planar == 3) {
+      value = nir_imm_vec4(b(), 0, 0, 0, 1);
+    } else {
+      auto* requested_lod = t.lod;
+      if (road) t.lod = nir_imm_float(b(), 0.f);
+      value = nir_build_tex_struct(b(), op, t);
+      if (road && key_.road_planar == 2) {
+        // Reduce highlight clipping where the material requests coarser levels.
+        auto* peak = nir_fmax(b(), nir_channel(b(),value,0),
+                     nir_fmax(b(),nir_channel(b(),value,1),nir_channel(b(),value,2)));
+        auto* amount = nir_fsat(b(),nir_fmul_imm(b(),requested_lod,0.33333333f));
+        auto* excess = nir_fmax(b(),nir_fadd_imm(b(),peak,-0.0625f),nir_imm_float(b(),0.f));
+        auto* gain = nir_frcp(b(),nir_fadd_imm(b(),nir_fmul_imm(b(),nir_fmul(b(),amount,excess),8.f),1.f));
+        value = nir_fmul(b(),value,nir_vec4(b(),gain,gain,gain,nir_imm_float(b(),1.f)));
+      }
+    }
     if (op == nir_texop_txd) {
       const uint32_t n = dimension == xenos::FetchOpDimension::k2D || dimension == xenos::FetchOpDimension::k1D ? 2 : 3;
       nir_tex_instr* tex = nir_instr_as_tex(nir_def_instr(value));

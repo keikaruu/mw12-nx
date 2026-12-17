@@ -249,6 +249,21 @@ void CopyTiledRow(uint8_t* dst_row, const uint8_t* guest, int32_t slice_offset, 
                   uint32_t run_count) {
   const uint32_t bpb = 1u << log2_bpb;
   const uint32_t whole = blocks_w & ~7u;
+  // Specialize full 16-byte runs only. Retain the scalar tail and unusual layouts.
+  bool regular = whole >= 16 && (run_count == 2 || run_count == 4 || run_count == 8);
+  for(uint32_t j=0; regular && j<run_count; ++j)
+    regular = runs[j].count*bpb == 16 && runs[j].first*bpb == j*16;
+  const auto fast = [&]<unsigned N>() {
+    for(uint32_t bx=0; bx<whole; bx+=8){
+      const uint8_t* group = guest + slice_offset + TiledOffset2D(gx0+int32_t(bx),gy,pitch_aligned,log2_bpb);
+      for(unsigned j=0;j<N;++j)
+        CopySwapRun<E>(dst_row + bx*bpb + j*16, group + runs[j].delta, 16);
+    }
+  };
+  if(regular && run_count==2) fast.template operator()<2>();
+  else if(regular && run_count==4) fast.template operator()<4>();
+  else if(regular && run_count==8) fast.template operator()<8>();
+  else
   for (uint32_t bx = 0; bx < whole; bx += 8) {
     const uint8_t* group = guest + slice_offset + TiledOffset2D(gx0 + int32_t(bx), gy, pitch_aligned, log2_bpb);
     for (uint32_t r = 0; r < run_count; ++r) {
@@ -404,6 +419,11 @@ TextureCache::Texture TextureCache::Load(const uint32_t* fetch, const Texture* r
         mips_source = snapshot + (mips & 0xFFF);
       }
     }
+  }
+  if (base == light_table_base_ && base && width == 64 && height == 1 &&
+      format == 38 && !f.tiled && !f.packed_mips && layers == 1 && depth == 1 &&
+      level_count == 1 && layout.base.level_data_extent_bytes <= sizeof(light_table_)) {
+    base_source = light_table_;
   }
   if (REXCVAR_GET(mw12_zero_texture_check)) {
     const uint32_t bytes = std::min<uint32_t>(std::max(layout.base.level_data_extent_bytes, 1u), 1u << 20);

@@ -46,6 +46,8 @@ struct LoadedShader {
   std::vector<uint32_t> code;     // the run-time microcode (guest byte order), kept when mw12_nir_shaders is set
   // The float constants that microcode reads, literals included (the NIR translation reads the literals from the
   // constant registers; the library bakes them in, so its window from the constant table leaves them out).
+  uint64_t static_skip = 0;
+  uint32_t gap_begin = 0, gap_end = 0;
   uint32_t code_constant_first = 0, code_constant_end = 256;
   // Pixel shaders: the colour targets (bit per RT 0..3) the microcode exports. The EDRAM keeps a target the shader
   // does not export; a host attachment left in the write mask gets undefined values instead (foliage G-buffer
@@ -156,7 +158,9 @@ class PipelineCache {
     uint16_t interpolators_read = 0;
     uint64_t outputs_written = 0;  // NirOutputsWritten (vertex shaders: the rect list geometry shader's input)
   };
-  std::mutex disk_mutex_;
+  std::mutex disk_mutex_, disk_io_mutex_;
+  std::vector<uint64_t> pending_disk_keys_;
+  bool defer_disk_ = false;
   std::unordered_map<uint64_t, DiskShader> disk_shaders_;  // disk_mutex_
   FILE* disk_file_ = nullptr;                              // appended to; disk_mutex_
   uint64_t disk_hits_ = 0, disk_misses_ = 0;               // disk_mutex_
