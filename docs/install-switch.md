@@ -114,3 +114,14 @@ switch/mw12/
 Open the homebrew menu in full-memory title takeover mode. If you use a
 forwarder, set the address space to 39 bits. Album applet mode has insufficient
 memory. Save data goes under `switch/mw12/user/`.
+
+### Switch renderer configurations
+
+Use `tools/switch/build_nro.ps1 -Deko3d` for development with runtime draw diagnostics.
+Add `-Shipping` for the optimized build with lean recording enabled. This fixes draw logging,
+setup and binding verification, texture mask profiling, shader skipping, GPU draw skipping
+and pixel constant overrides to their normal gameplay settings. Other settings, including
+controller vibration, still come from the TOML. Both builds use the release directory layout.
+
+To test constant upload boundaries, compile `tools/switch/test_constant_ranges.cpp`
+with a C++20 host compiler and assertions enabled, then run the executable.

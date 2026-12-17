@@ -1122,6 +1122,9 @@ void Renderer::LatchFrameCvars() {
   const int32_t template_frame = REXCVAR_GET(mw12_record_template_frame);
   record_template_capture_ = template_frame >= 0 && frame_ >= uint64_t(template_frame) &&
                              frame_ - uint64_t(template_frame) < 8;
+#if defined(MW12_SHIPPING)
+  constexpr bool lean = lean_;
+#else
   const bool lean = REXCVAR_GET(mw12_record_lean);
   if (lean != lean_) {
     REXLOG_INFO("[mw12r] record lean {} at frame {}", lean ? "on" : "off", frame_);
@@ -1129,6 +1132,7 @@ void Renderer::LatchFrameCvars() {
       CloseBusySpan();  // the sampled timers take over
     }
   }
+#endif
   // Latched in both modes, so a switch to lean starts from this frame's values.
   LeanCvars& c = lean_cvars_;
   c.draw_log = REXCVAR_GET(mw12_draw_log);
@@ -1151,13 +1155,17 @@ void Renderer::LatchFrameCvars() {
   c.setup_verify = REXCVAR_GET(mw12_setup_verify);
   // The setup cache needs the register deltas (the record thread) and the latched cvars (lean).
   setup_cache_on_ = lean && c.setup_cache && register_class_ != nullptr;
+#if !defined(MW12_SHIPPING)
   setup_verify_ = c.setup_verify;
+#endif
   ++setup_generation_;  // the setup read this frame's cvars
   ReportSetupCache();
-  if (c.skip_ps != REXCVAR_GET(mw12_skip_ps)) {
+  if (kDrawDiagnostics && c.skip_ps != REXCVAR_GET(mw12_skip_ps)) {
     c.skip_ps = REXCVAR_GET(mw12_skip_ps);
   }
+#if !defined(MW12_SHIPPING)
   lean_ = lean;
+#endif
   edram_.LatchCvars(lean, c.barrier_tracking, c.barrier_narrow, c.depth_handover);
   if (textures_) {
     textures_->lean = lean;
@@ -2133,7 +2141,7 @@ void Renderer::BackDrawPacket(const Regs& regs, const DrawPacket& packet) {
     phase_ticks_[kPhaseRecord] += end - record_start_;
     record_start_ = 0;
   }
-  if (lean_ ? lean_cvars_.draw_log : REXCVAR_GET(mw12_draw_log)) {
+  if (kDrawDiagnostics && (lean_ ? lean_cvars_.draw_log : REXCVAR_GET(mw12_draw_log))) {
     RecordDraw(regs, packet.draw, reason);
   }
   if (draws_submission_ != vk_.submitted_frames()) {
@@ -2970,7 +2978,7 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
   // Computed in place in the memo (the bindings of the last draw): no 32-slot copies in and out every draw.
   const TextureBindings::Result bound =
       texture_bindings_.Bind(regs, used_slots, draw.fetch_writes, fetch_dirty_, setup_cache_on_, phase_start,
-                             lean_ && lean_cvars_.profile_texture_mask_changes);
+                             kDrawDiagnostics && lean_ && lean_cvars_.profile_texture_mask_changes);
   TextureCache::Binding* const slots = texture_bindings_.slots();
   const bool same_slots = bound.same_slots;
   const uint32_t lookup_slots = bound.lookup_slots;
@@ -2992,7 +3000,7 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
   phase_ticks_[kPhaseTexCached] += bound.ticks[TextureBindings::kTickCached];
   phase_ticks_[kPhaseTexPrecheck] += bound.ticks[TextureBindings::kTickPrecheck];
   phase_ticks_[kPhaseTexUploadEnd] += bound.ticks[TextureBindings::kTickUploadEnd];
-  if (lean_ ? lean_cvars_.verify_bindings : REXCVAR_GET(mw12_verify_bindings)) {
+  if (kDrawDiagnostics && (lean_ ? lean_cvars_.verify_bindings : REXCVAR_GET(mw12_verify_bindings))) {
     // The slots that came from a memo (the draw's or the cache's remembered bindings) against a fresh lookup.
     for (uint32_t bits = used_slots & ~lookup_slots; bits; bits &= bits - 1) {
       const uint32_t slot = uint32_t(__builtin_ctz(bits));
@@ -3116,11 +3124,13 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
     ++stats_.skipped_shader;
     return kDrawSkipShader;
   }
+#if !defined(MW12_SHIPPING)
   if (const std::string& skip = lean_ ? lean_cvars_.skip_ps : REXCVAR_GET(mw12_skip_ps);
       !skip.empty() && pixel_shader_.shader &&
       skip.find(fmt::format("{:08X}", uint32_t(pixel_shader_.shader->resource_id))) != std::string::npos) {
     return kDrawSkipShader;
   }
+#endif
   phase_start = BackTicks();
 
   // The shared block (texture slots, viewport, loops...); the vertex and pixel float constants came from the ring
@@ -3142,7 +3152,7 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
   bool compact = false;
 #if defined(MW12_DEKO3D)
   compact = lean_ && lean_cvars_.compact_shared && textures_->handles() &&
-            !lean_cvars_.verify_bindings && lean_cvars_.texture_payload_mode == 1;
+            (!kDrawDiagnostics || !lean_cvars_.verify_bindings) && lean_cvars_.texture_payload_mode == 1;
 #endif
   const bool covered = shared_.compact == compact &&
                        (!compact || !(used_slots & ~shared_.uploaded_slots));
@@ -3166,23 +3176,24 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
     const bool patch_dynamic = reuse_texture_payload && texture_payload_mode == 1;
     const uint32_t first_word = patch_dynamic ? kSharedMisc * 4 : (compact ? kSharedSlotInvSize * 4 : 0);
     const size_t compare_bytes = patch_dynamic ? (kSharedSlotHandles - kSharedMisc) * 16 : sizeof(shared) - first_word * 4;
-    const bool tight = compact;
     const unsigned spanBytes=used_slots?(32u-__builtin_clz(used_slots))*16:0;
-    const bool split=tight && !patch_dynamic && spanBytes<512;
+    const bool split = compact && !patch_dynamic && spanBytes < 512;
     const auto init_middle=[&](){
       // All of remap, loops and fetch codes get overwritten. Zero only the holes.
       static_assert(sizeof(layout.fetch_codes)==64);
       std::memset(shared+kSharedMisc*4,0,48);
       std::memset(shared+kSharedMemExport*4,0,16);
     };
-    if (patch_dynamic) {
-      if(tight)init_middle();else std::memset(shared + first_word, 0, compare_bytes);
+    if (compact) {
+      if (!patch_dynamic) {
+        std::memset(shared + kSharedSlotInvSize * 4, 0, spanBytes);
+        std::memset(shared + kSharedSlotHandles * 4, 0, spanBytes);
+      }
+      init_middle();
     } else {
-      if(tight){
-        std::memset(shared+kSharedSlotInvSize*4,0,spanBytes);
-        std::memset(shared+kSharedSlotHandles*4,0,spanBytes);
-        init_middle();
-      }else std::memset(shared + first_word, 0, compare_bytes);
+      std::memset(shared + first_word, 0, compare_bytes);
+    }
+    if (!patch_dynamic) {
       // The slots the shaders read (the others are never looked at).
       for (uint32_t bits = used_slots; bits; bits &= bits - 1) {
         const uint32_t slot = uint32_t(__builtin_ctz(bits));
@@ -3253,7 +3264,7 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
         const auto* src = reinterpret_cast<const uint8_t*>(shared_.shared_copy);
         auto* dst = shared_block.data;
         // Align both writes to cache lines and keep unused gaps outside the read set.
-        const uint32_t span = tight ? spanBytes : used_slots ? ((32u - __builtin_clz(used_slots) + 3u) & ~3u) * 16u : 0u;
+        const uint32_t span = compact ? spanBytes : used_slots ? ((32u - __builtin_clz(used_slots) + 3u) & ~3u) * 16u : 0u;
         if (span) std::memcpy(dst + 512, src + 512, span);
         std::memcpy(dst + 1024, src + 1024, 320 + span);
       } else {
@@ -3436,7 +3447,8 @@ uint32_t Renderer::BackDraw(const Regs& regs, const DrawPacket& p) {
   }
 
   // Ceiling test (diagnostic, live): everything is recorded but the draw command itself (no GPU work for geometry).
-  const bool skip_gpu = lean_ ? lean_cvars_.skip_gpu_draws : REXCVAR_GET(mw12_skip_gpu_draws);
+  const bool skip_gpu = kDrawDiagnostics &&
+      (lean_ ? lean_cvars_.skip_gpu_draws : REXCVAR_GET(mw12_skip_gpu_draws));
   if (p.index_type) {
     if (!skip_gpu) {
       gpu.DrawIndexed(p.index_buffer, p.index_offset, p.index_type == 2, p.index_count, p.vertex_offset);

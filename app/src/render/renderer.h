@@ -334,7 +334,7 @@ class Renderer : private DrawInputsHost, private TextureBindings::Host, private 
   bool setup_dirty_ = true;
   uint32_t fetch_dirty_ = ~0u;
   std::unique_ptr<uint32_t[]> setup_register_changes_;  // per register, for the report (top registers)
-  bool setup_cache_on_ = false, setup_verify_ = false;   // latched once a frame
+  bool setup_cache_on_ = false;   // latched once a frame
   uint64_t setup_generation_ = 0;                        // a frame's latched cvars
   void ReportSetupCache();
   // The corners of Direct3D's clear rectangle (its vertex shader's first fetch), for NoteDepthClear.
@@ -577,7 +577,15 @@ class Renderer : private DrawInputsHost, private TextureBindings::Host, private 
   // mw12_record_lean, latched on the record thread at each swap (and at AttachStream): the record thread's per-packet
   // and per-draw diagnostics are left out (phase timers, cvar reads per draw, hash-set diagnostics, the index buffer
   // bound again for every draw). The cvars the draws read are latched with it, once a frame.
+#if defined(MW12_SHIPPING)
+  static constexpr bool kDrawDiagnostics = false;
+  static constexpr bool lean_ = true;
+  static constexpr bool setup_verify_ = false;
+#else
+  static constexpr bool kDrawDiagnostics = true;
   bool lean_ = false;
+  bool setup_verify_ = false;
+#endif
   struct LeanCvars {
     bool profile_texture_mask_changes = false;
     bool draw_log = false, shadow_gather = true, verify_bindings = false, texture_post_spec = true,

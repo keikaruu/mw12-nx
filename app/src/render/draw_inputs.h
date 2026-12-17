@@ -239,7 +239,6 @@ class DrawInputs {
     bool original_values[2] = {};
     uint32_t light_loop = 0;
     uint64_t skipped[2]{};
-    uint32_t gap_lo[2]{},gap_hi[2]{};
     bool sparse_light = false;
     uint64_t range_hits = 0;
     uint64_t range_candidates = 0;

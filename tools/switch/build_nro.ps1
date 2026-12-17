@@ -26,6 +26,7 @@ param(
     [switch]$LtoGame,
     [switch]$LtoSdkNoRenderer,
     [switch]$Deko3d,
+    [switch]$Shipping,
     [int]$LtoJobs = 6,
     [ValidateSet('', 'generate', 'use')][string]$Pgo = '',
     [string]$ProfileDir = 'E:/NFS_MW12_NX_dump/pgo/profile',
@@ -110,7 +111,8 @@ if ($Reconfigure -or -not (Test-Path "$out/CMakeCache.txt")) {
 }
 # The renderer's backend (MW12_DEKO3D: deko3d, no NVK at run time). Set on every build: the define is on the mw12
 # target only, so switching recompiles the renderer, not the generated code.
-Invoke-CMake 'backend' @('-S', "$root/app", '-B', $out, "-DMW12_DEKO3D=$(if ($Deko3d) { 'ON' } else { 'OFF' })")
+if ($Shipping -and !$Deko3d) { throw "-Shipping requires -Deko3d" }
+Invoke-CMake 'backend' @("-DMW12_SHIPPING=$(if ($Shipping) { 'ON' } else { 'OFF' })", '-S', "$root/app", '-B', $out, "-DMW12_DEKO3D=$(if ($Deko3d) { 'ON' } else { 'OFF' })")
 $start = Get-Date
 Invoke-CMake 'build' @('--build', $out, '-j', "$Jobs")
 Write-Output "Built $out/mw12.nro in $([int]((Get-Date) - $start).TotalMinutes) min"
