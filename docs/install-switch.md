@@ -125,3 +125,11 @@ controller vibration, still come from the TOML. Both builds use the release dire
 
 To test constant upload boundaries, compile `tools/switch/test_constant_ranges.cpp`
 with a C++20 host compiler and assertions enabled, then run the executable.
+
+### Building the 0.2.0 release
+
+For the restored 0.2.0 sources, check out [3f94874](https://github.com/keikaruu/mw12-nx/commit/3f94874059bc9ba51e96ba896cb37831d7c7f835) before following the build steps.
+The original v0.2.0 tag points to the earlier source snapshot. It has been left in place
+to keep existing links stable. The restored revision includes the streetlight and wet-road
+fixes, the Switch SDK patch, and the matching TOML. Generate guest code locally from your
+own copy. The shipping specialization on main was added after 0.2.0.
