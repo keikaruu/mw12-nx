@@ -1452,6 +1452,7 @@ void Renderer::Send(PacketHeader& packet, bool registers, bool wake) {
 }
 
 bool Renderer::SendRegisters(const PacketHeader* following, bool wake, bool direct) {
+  if (!stream_->WrittenCount()) return false;
   const uint64_t start = Ticks();
   uint32_t* sent = sent_registers_.get();
   const uint32_t written = stream_->WrittenCount();

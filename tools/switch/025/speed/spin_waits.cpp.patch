@@ -1,0 +1,384 @@
+--- a/app/src/spin_waits.cpp
++++ b/app/src/spin_waits.cpp
+@@ -1,13 +1,13 @@
+ // The game's busy-wait loops sleep briefly per iteration instead of spinning a core.
+ //
+ // The profile of gameplay (main thread ~97% of a core) showed two spins that are pure waiting:
+-//  - frame limiter sub_89630390: polls the kernel millisecond tick (sub_89649DA0, the call that
+-//    returns to 0x89630428) until the frame's time is due. The tick has 1 ms resolution, so a
++//  - frame limiter sub_89639488: polls the kernel millisecond tick (sub_89652E00, the call that
++//    returns to 0x89639520) until the frame's time is due. The tick has 1 ms resolution, so a
+ //    0.5 ms sleep per poll keeps the timing; the limiter's schedule is cumulative (no drift).
+-//  - GPU fence wait sub_896670E0: calls sub_89663868 once per iteration (spin hints, timeout
++//  - GPU fence wait sub_89670140: calls sub_8966C8C8 once per iteration (spin hints, timeout
+ //    bookkeeping) until the GPU passes the fence; a sleep there delays the wake-up <= 0.5 ms.
+-//  - job wait poll sub_898D6F50: one step of the job system's "wait until done, running jobs meanwhile"
+-//    loop (sub_898DADF8 and others). With a negative timeout it never sleeps, so the main thread spun
++//  - job wait poll sub_898DFEF8: one step of the job system's "wait until done, running jobs meanwhile"
++//    loop (sub_898E3DA0 and others). With a negative timeout it never sleeps, so the main thread spun
+ //    there (12% of its samples on the console) on the same three cores as the job workers it waits
+ //    for: it now yields its core first.
+ // On the PC this only frees a core; on a 3-core Switch the spins would steal time from the
+@@ -38,29 +38,14 @@
+ #include <windows.h>
+ #endif
+ 
+-REXCVAR_DEFINE_INT32(mw12_job_wait_mode, 0, "MW12",
+-                     "How a job wait step with no sleep gives the core away: 0 yield (sched_yield), 1 yield with core "
+-                     "migration (Switch), 2 yield to any thread (Switch), 3 sleep 50 us, 4 sleep until a job "
+-                     "finishes (at most 200 us)");
+-REXCVAR_DEFINE_INT32(mw12_main_priority, 0, "MW12",
+-                     "Switch: the game main thread's Horizon priority (0: the guest default 0x3B); applied live once "
+-                     "a frame");
+-REXCVAR_DEFINE_INT32(mw12_worker_priority, 0, "MW12",
+-                     "Switch: the Horizon priority of the game's four job workers (the threads running job "
+-                     "sub_8997E958; 0: the guest default 0x3B); applied live at their next job");
+-REXCVAR_DEFINE_INT32(mw12_mixer_priority, 0, "MW12",
+-                     "Switch: the Horizon priority of the game's audio mixer thread (the one running job "
+-                     "sub_898A6B18; 0: the guest default 0x3B); applied live at its next job");
+-REXCVAR_DEFINE_BOOL(mw12_skip_mixer, false, "MW12",
+-                    "Diagnostic: the audio mixer's job (sub_898A6B18) returns without running (silence) - measures "
+-                    "what its CPU costs the other threads");
+-REXCVAR_DEFINE_INT32(mw12_main_cores, 0, "MW12",
+-                     "Switch: cores the game's main thread may run on (bit mask, 1 = core 0; 0: any of 0-3, as "
+-                     "before); applied live once a frame");
+-REXCVAR_DEFINE_INT32(mw12_worker_cores, 0, "MW12",
+-                     "Switch: cores the game's four job workers may run on (bit mask; 0: any of 0-3); applied live");
+-REXCVAR_DEFINE_INT32(mw12_mixer_cores, 0, "MW12",
+-                     "Switch: cores the game's audio mixer thread may run on (bit mask; 0: any of 0-3); applied live");
++REXCVAR_DECLARE(int32_t, mw12_job_wait_mode);
++REXCVAR_DECLARE(int32_t, mw12_main_priority);
++REXCVAR_DECLARE(int32_t, mw12_worker_priority);
++REXCVAR_DECLARE(int32_t, mw12_mixer_priority);
++REXCVAR_DECLARE(bool, mw12_skip_mixer);
++REXCVAR_DECLARE(int32_t, mw12_main_cores);
++REXCVAR_DECLARE(int32_t, mw12_worker_cores);
++REXCVAR_DECLARE(int32_t, mw12_mixer_cores);
+ 
+ #if defined(__SWITCH__)
+ extern "C" bool RexSwitchSetCurrentThreadPriorityOk(int priority);  // sdk/src/core/threading_switch.h
+@@ -70,14 +55,14 @@
+ extern "C" void svcSleepThread(int64_t nano);
+ #endif
+ 
+-extern "C" void __imp__sub_89649DA0(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_89663868(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_898D6F50(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_896670E0(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_89652E00(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_8966C8C8(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_898DFEF8(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_89670140(PPCContext& __restrict, uint8_t*);
+ 
+ namespace {
+ 
+-constexpr uint32_t kLimiterPollReturn = 0x89630428;
++constexpr uint32_t kLimiterPollReturn = 0x89639520;
+ 
+ bool SpinSleepEnabled() {
+   static const bool on = [] {
+@@ -109,24 +94,24 @@
+ }
+ 
+ std::atomic<uint32_t> g_limiter_sleeps{0}, g_fence_sleeps{0}, g_job_yields{0}, g_fence_waits{0};
+-std::atomic<uint64_t> g_fence_wait_us{0};  // time inside the D3D GPU fence wait (sub_896670E0)
++std::atomic<uint64_t> g_fence_wait_us{0};  // time inside the D3D GPU fence wait (sub_89670140)
+ 
+ void CountAndReport(std::atomic<uint32_t>& counter) {}
+ 
+ }  // namespace
+ 
+-// Kernel millisecond tick read ([[0x89300940]+16]); only the frame limiter's poll sleeps.
+-REX_HOOK_RAW(sub_89649DA0) {
++// Kernel millisecond tick read ([[0x8930A880]+16]); only the frame limiter's poll sleeps.
++REX_HOOK_RAW(sub_89652E00) {
+   if (ctx.lr == kLimiterPollReturn && SpinSleepEnabled()) {
+     SleepMicroseconds(500);
+     CountAndReport(g_limiter_sleeps);
+   }
+-  __imp__sub_89649DA0(ctx, base);
++  __imp__sub_89652E00(ctx, base);
+ }
+ 
+ // One iteration of the GPU fence wait: until the renderer writes results to guest memory, at most 0.5 ms
+ // (mw12_fence_wake; fence_signal.cpp), else a fixed 0.5 ms sleep.
+-REX_HOOK_RAW(sub_89663868) {
++REX_HOOK_RAW(sub_8966C8C8) {
+   if (SpinSleepEnabled()) {
+     thread_local uint64_t seen = 0;
+     if (!rex::system::WaitGuestFenceProgress(seen, 500)) {
+@@ -134,14 +119,14 @@
+     }
+     CountAndReport(g_fence_sleeps);
+   }
+-  __imp__sub_89663868(ctx, base);
++  __imp__sub_8966C8C8(ctx, base);
+ }
+ 
+ // Job waits by event (mw12_job_wait_mode 4). The frame timeline in town (2026-11-09) showed the main thread still in
+ // a job wait 3.4 ms a frame after the job it waited for had ended: each poll step yielded its core to the threads of
+ // the same priority on that core (job workers, the audio mixer, background threads, all 0x3B since the game's own
+ // priorities are ignored) and got it back only after their time slice. Here the step sleeps until any job finishes
+-// (sub_898DA5D0, which runs a job and marks it done, returns; at most 200 us, for completions that do not go through it) and wakes at once when one does.
++// (sub_898E3578, which runs a job and marks it done, returns; at most 200 us, for completions that do not go through it) and wakes at once when one does.
+ namespace {
+ std::mutex g_job_mutex;
+ std::condition_variable g_job_cv;
+@@ -255,7 +240,7 @@
+ 
+ // One step of a job wait (r3 predicate, r4 its argument, r5 sleep in ms when >= 0): with no sleep asked it
+ // yields the core first, so the job workers it waits for run.
+-REX_HOOK_RAW(sub_898D6F50) {
++REX_HOOK_RAW(sub_898DFEF8) {
+   rex::trace::Point(rex::trace::kJobPoll, uint32_t(ctx.lr), uint32_t(ctx.r5.u32));
+   if (ctx.r5.s32 < 0 && SpinSleepEnabled()) {
+     switch (REXCVAR_GET(mw12_job_wait_mode)) {
+@@ -279,7 +264,7 @@
+     }
+     CountAndReport(g_job_yields);
+   }
+-  __imp__sub_898D6F50(ctx, base);
++  __imp__sub_898DFEF8(ctx, base);
+ }
+ 
+ #if defined(__SWITCH__)
+@@ -288,8 +273,8 @@
+ // shares cores at the same priority 0x3B with the audio mixer (2.8 ms chunks) and the job workers: in its job waits
+ // it yields its core to them and gets it back late.
+ // Placement of the game's key threads (priority and cores), set by each thread itself when its settings change: the
+-// main thread from the frame limiter (only it runs that), a job worker at its next worker job (sub_8997E958), the
+-// audio mixer at its next mixing job (sub_898A6B18). On the Xbox 360 the game gave the main thread and its four
++// main thread from the frame limiter (only it runs that), a job worker at its next worker job (sub_89987988), the
++// audio mixer at its next mixing job (sub_898AFAC8). On the Xbox 360 the game gave the main thread and its four
+ // workers hardware threads of their own (0; 1, 2, 3, 5) and the mixer another (4); here they share three cores at
+ // one priority (0x3B) with background threads, and Horizon queues a woken thread on its last core even when another
+ // core is free.
+@@ -336,19 +321,17 @@
+ }
+ #endif
+ 
+-// The D3D GPU fence wait as a whole (its iterations are sub_89663868 above): how long the game's threads wait for
++// The D3D GPU fence wait as a whole (its iterations are sub_8966C8C8 above): how long the game's threads wait for
+ // the renderer, per second in the [spin] report. The first calls are logged with their arguments.
+-REX_HOOK_RAW(sub_896670E0) {
+-  __imp__sub_896670E0(ctx, base);
++REX_HOOK_RAW(sub_89670140) {
++  __imp__sub_89670140(ctx, base);
+ }
+ 
+ // Frame timeline spans (frame_trace.h) on the game's frame limiter, its job waits and its job runs.
+-extern "C" void __imp__sub_89630390(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_89639488(PPCContext& __restrict, uint8_t*);
+ // Off by the user's decision 2026-11-23: 1/30 s steps break the car's collisions (wheel sinks, clips into fences),
+ // and physics substeps inside them did not fix it (docs/experiments.md 2026-11-23).
+-REXCVAR_DEFINE_BOOL(mw12_sim_30hz, false, "MW12",
+-                    "Experiment: the game's own slow-frame path (steps of 1/30 s) is forced on and the elapsed period "
+-                    "count is rounded to an even number (with a carry, so the game speed stays exact)");
++REXCVAR_DECLARE(bool, mw12_sim_30hz);
+ 
+ namespace {
+ uint32_t LoadBE32(const uint8_t* base, uint32_t addr) {
+@@ -363,45 +346,13 @@
+ 
+ }  // namespace
+ 
+-// Live traffic density: sub_8920F940(r3 = Traffic object T) runs at the start of every traffic update and computes the
++// Live traffic density: sub_892115B8(r3 = Traffic object T) runs at the start of every traffic update and computes the
+ // effective density float at T+0xA3080 (= T+0xA3078 * T+0xA3070). The spawn code reads it (0 = no spawns, the spawn
+ // interval is inversely proportional to it), so scaling it after the call changes how much traffic is spawned.
+-extern "C" void __imp__sub_8920F940(PPCContext& __restrict, uint8_t*);
+-REXCVAR_DEFINE_DOUBLE(mw12_traffic_scale, 1.0, "MW12",
+-                      "Traffic density multiplier (0.5-1.0, 1.0 = unchanged): scales the effective density the game "
+-                      "computes at the start of each traffic update");
+-
+-REX_HOOK_RAW(sub_8920F940) {
+-  const uint32_t traffic = ctx.r3.u32;
+-  __imp__sub_8920F940(ctx, base);
+-  static double last_logged = 1.0;
+-  static uint32_t calls = 0;
+-  double scale = REXCVAR_GET(mw12_traffic_scale);
+-  if (!(scale >= 0.5)) scale = 0.5;
+-  if (scale > 1.0) scale = 1.0;
+-  if (scale != last_logged) {
+-    REXLOG_INFO("[traffic] density scale {}", scale);
+-    last_logged = scale;
+-  }
+-  const bool apply = scale != 1.0 && traffic;
+-  float before = 0.0f;
+-  float after = 0.0f;
+-  if (traffic) {
+-    const uint32_t raw = LoadBE32(base, traffic + 0xA3080);
+-    std::memcpy(&before, &raw, sizeof(before));
+-    after = apply ? float(before * scale) : before;
+-    if (apply) {
+-      uint32_t out;
+-      std::memcpy(&out, &after, sizeof(out));
+-      StoreBE32(base, traffic + 0xA3080, out);
+-    }
+-  }
+-  if (++calls % 600 == 0) {
+-    REXLOG_INFO("[traffic] density unscaled {} scaled {} (calls {})", before, after, calls);
+-  }
+-}
+-
+-REX_HOOK_RAW(sub_89630390) {
++extern "C" void __imp__sub_892115B8(PPCContext& __restrict, uint8_t*);
++REXCVAR_DECLARE(double, mw12_traffic_scale);
++
++REX_HOOK_RAW(sub_89639488) {
+   t_is_main = true;
+ #if defined(__SWITCH__)
+   ApplyMainPriority();
+@@ -425,70 +376,12 @@
+   const bool flight = g_fl_frame_on && FlightOn();
+   FlightEnd flight_end{ctx, flight, flight ? FlightNowNs() : 0, flight ? FlightCpuNs() : 0};
+   rex::trace::Span span(rex::trace::kLimiter, uint32_t(ctx.lr));
+-  static uint64_t calls = 0, sum_ret = 0, sum_ret2 = 0, sum_60c = 0, sum_608 = 0, no_apath = 0;
+-  static uint32_t carry = 0;
+-  static bool have_orig = false, first = true;
+-  static uint8_t orig = 0;
+-  const uint32_t L = ctx.r3.u32, out_addr = ctx.r6.u32;
+-  const uint32_t obj = L - 0x5FC5C0;
+-  const bool on = REXCVAR_GET(mw12_sim_30hz);
+-  if (first) {
+-    first = false;
+-    REXLOG_INFO("[sim30] obj {:08X} L {:08X} byte[+204] {} bytes[+5FC628..2B] {} {} {} {} int[+5FC610] {} int[+268] {} "
+-                "period(L+32) {} min {} max {}",
+-                obj, L, *(base + obj + 204), *(base + obj + 0x5FC628), *(base + obj + 0x5FC629),
+-                *(base + obj + 0x5FC62A), *(base + obj + 0x5FC62B), int32_t(LoadBE32(base, obj + 0x5FC610)),
+-                int32_t(LoadBE32(base, obj + 268)), int64_t(LoadBE64(base, L + 32)), ctx.r4.s32, ctx.r5.s32);
+-  }
+-  if (calls > 0) {  // what the previous call's frame was given
+-    sum_60c += LoadBE32(base, obj + 0x5FC60C);
+-    sum_608 += LoadBE32(base, obj + 0x5FC608);
+-  }
+-  if (*(base + obj + 204) == 0) ++no_apath;
+-  uint8_t* flag = base + obj + 0x5FC62A;
+-  if (on) {
+-    if (!have_orig) {
+-      have_orig = true;
+-      orig = *flag;
+-    }
+-    *flag = 1;
+-  } else if (have_orig) {
+-    *flag = orig;
+-    have_orig = false;
+-    carry = 0;
+-  }
+-  __imp__sub_89630390(ctx, base);
+-  const int32_t ret = ctx.r3.s32;
+-  int32_t ret2 = ret;
+-  if (on) {
+-    const uint32_t total = uint32_t(ret) + carry;
+-    ret2 = int32_t(total & ~1u);
+-    carry = total & 1u;
+-    if (ret2 < 2) {
+-      ret2 = 2;
+-      carry = 0;
+-    }
+-    ctx.r3.u64 = uint64_t(uint32_t(ret2));
+-    if (out_addr) {  // the sim clock increment keeps its difference to the step count
+-      const int32_t out = int32_t(LoadBE32(base, out_addr));
+-      StoreBE32(base, out_addr, uint32_t(out + (ret2 - ret)));
+-    }
+-  }
+-  ++calls;
+-  sum_ret += uint32_t(ret);
+-  sum_ret2 += uint32_t(ret2);
+-  if (calls % 600 == 0) {
+-    const double n = 600.0;
+-    REXLOG_INFO("[sim30] calls {} on {} avg ret {:.3f} avg ret' {:.3f} avg [5FC60C] {:.3f} avg [5FC608] {:.3f} "
+-                "frames with byte[+204]==0: {}",
+-                calls, on, sum_ret / n, sum_ret2 / n, sum_60c / n, sum_608 / n, no_apath);
+-    sum_ret = sum_ret2 = sum_60c = sum_608 = no_apath = 0;
+-  }
+-}
+-
+-extern "C" void __imp__sub_898DADF8(PPCContext& __restrict, uint8_t*);
+-// sub_898DADF8(handle, ...): waits until the job [handle+4] is done, running other jobs meanwhile.
+-REX_HOOK_RAW(sub_898DADF8) {
++  __imp__sub_89639488(ctx, base);
++}
++
++extern "C" void __imp__sub_898E3DA0(PPCContext& __restrict, uint8_t*);
++// sub_898E3DA0(handle, ...): waits until the job [handle+4] is done, running other jobs meanwhile.
++REX_HOOK_RAW(sub_898E3DA0) {
+   const bool on = rex::trace::Active();
+   if (on) {
+     const uint32_t handle = ctx.r3.u32;
+@@ -499,7 +392,7 @@
+   const bool flight = t_is_main && g_fl_wait_depth == 0 && FlightOn();
+   const uint64_t flight_ns = flight ? FlightNowNs() : 0, flight_cpu = flight ? FlightCpuNs() : 0;
+   if (t_is_main) ++g_fl_wait_depth;
+-  __imp__sub_898DADF8(ctx, base);
++  __imp__sub_898E3DA0(ctx, base);
+   if (t_is_main) --g_fl_wait_depth;
+   if (flight) {
+     g_fl_main.jobwait_ns += FlightSince(FlightNowNs(), flight_ns);
+@@ -510,28 +403,28 @@
+ }
+ 
+ #if !MW12_DIAGNOSTICS  // the diagnostic build counts job runs in hawaii_overrides.cpp
+-// sub_898D8AC8(job, ...) runs the job function [job+24].
+-extern "C" void __imp__sub_898D8AC8(PPCContext& __restrict, uint8_t*);
+-REX_HOOK_RAW(sub_898D8AC8) {
++// sub_898E1A70(job, ...) runs the job function [job+24].
++extern "C" void __imp__sub_898E1A70(PPCContext& __restrict, uint8_t*);
++REX_HOOK_RAW(sub_898E1A70) {
+   const uint32_t fn = __builtin_bswap32(*reinterpret_cast<uint32_t*>(base + ctx.r3.u32 + 24));
+ #if defined(__SWITCH__)
+-  if (fn == 0x8997E958 && !t_is_main) {  // the workers' own job: this thread is one of the four
++  if (fn == 0x89987988 && !t_is_main) {  // the workers' own job: this thread is one of the four
+     ApplyWorkerPriority();
+-  } else if (fn == 0x898A6B18 && !t_is_main) {  // the audio mixer's job
++  } else if (fn == 0x898AFAC8 && !t_is_main) {  // the audio mixer's job
+     ApplyMixerPlacement();
+   }
+ #endif
+-  if (fn == 0x898A6B18 && REXCVAR_GET(mw12_skip_mixer)) return;  // diagnostic: silence the mixer
++  if (fn == 0x898AFAC8 && REXCVAR_GET(mw12_skip_mixer)) return;  // diagnostic: silence the mixer
+   const bool on = rex::trace::Active();
+   if (on) {
+     rex::trace::detail::Record(rex::trace::kJob, 'B', fn, ctx.r3.u32);
+   }
+   // MW12 (mw12_flight): job runs by thread (outermost), wall; CPU time for the mixer only (a system call each side).
+   const bool flight = t_fl_job_depth == 0 && FlightOn();
+-  const bool mixer = flight && fn == 0x898A6B18 && !t_is_main;
++  const bool mixer = flight && fn == 0x898AFAC8 && !t_is_main;
+   const uint64_t flight_ns = flight ? FlightNowNs() : 0, flight_cpu = mixer ? FlightCpuNs() : 0;
+   ++t_fl_job_depth;
+-  __imp__sub_898D8AC8(ctx, base);
++  __imp__sub_898E1A70(ctx, base);
+   --t_fl_job_depth;
+   if (flight) {
+     const uint64_t took = FlightSince(FlightNowNs(), flight_ns);
+@@ -551,20 +444,20 @@
+   if (on) rex::trace::detail::Record(rex::trace::kJob, 'E', 0, 0);
+ }
+ 
+-// sub_898DA5D0(job, ...): runs a job (sub_898D8AC8), then marks it done (atomic updates of its counters), starts its
++// sub_898E3578(job, ...): runs a job (sub_898E1A70), then marks it done (atomic updates of its counters), starts its
+ // continuation and returns its node to the free list. A waiter can see the job done only after this returns: the
+-// trace showed the main thread polling 20 us after sub_898D8AC8 returned, still finding it not done.
+-extern "C" void __imp__sub_898DA5D0(PPCContext& __restrict, uint8_t*);
+-REX_HOOK_RAW(sub_898DA5D0) {
+-  __imp__sub_898DA5D0(ctx, base);
++// trace showed the main thread polling 20 us after sub_898E1A70 returned, still finding it not done.
++extern "C" void __imp__sub_898E3578(PPCContext& __restrict, uint8_t*);
++REX_HOOK_RAW(sub_898E3578) {
++  __imp__sub_898E3578(ctx, base);
+   JobFinished();
+ }
+ 
+-// Job creation sub_898D9718(..., r5 descriptor): returns a handle whose [+4] is the new job.
+-extern "C" void __imp__sub_898D9718(PPCContext& __restrict, uint8_t*);
+-REX_HOOK_RAW(sub_898D9718) {
++// Job creation sub_898E26C0(..., r5 descriptor): returns a handle whose [+4] is the new job.
++extern "C" void __imp__sub_898E26C0(PPCContext& __restrict, uint8_t*);
++REX_HOOK_RAW(sub_898E26C0) {
+   const uint32_t desc = ctx.r5.u32;
+-  __imp__sub_898D9718(ctx, base);
++  __imp__sub_898E26C0(ctx, base);
+   if (rex::trace::Active() && ctx.r3.u32) {
+     rex::trace::detail::Record(rex::trace::kJobCreate, 'P',
+                                __builtin_bswap32(*reinterpret_cast<uint32_t*>(base + ctx.r3.u32 + 4)), desc);

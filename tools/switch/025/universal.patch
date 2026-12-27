@@ -1,0 +1,61 @@
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -43,6 +43,8 @@
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtimer.h>
+ 
++extern "C" const rex::PPCImageInfo speed_PPCImageConfig_hawaii, update_PPCImageConfig_hawaii;
++extern "C" unsigned mw12_auto_entry();
+ namespace rex::system {
+ 
+ constexpr uint32_t kDeferredOverlappedDelayMillis = 100;
+@@ -744,6 +746,19 @@
+   // Wire recompiled code (if any) before publishing to user_modules_, so a
+   // failure in this block leaves no half-loaded entry behind.
+   auto recomp = FindRecompiledModule(path);
++  // Check the real loaded DLL before any guest code runs.
++  if (title_id() == 0x45410961 && module->is_dll_module() &&
++      NormalizeGuestPath(name) == "hawaii.xex.dll") {
++    const auto entry = module->entry_point();
++    REXLOG_WARN("[mw12-dlc-native] image={} entry={:08X} binding={}", path, entry,
++                recomp ? recomp->guest_path : "missing");
++    if (entry != mw12_auto_entry() || !recomp || recomp->shared_lib_name != "mw12_hawaii_xex") {
++      REXLOG_ERROR("[mw12-dlc-native] Selected shader package and loaded Hawaii version differ.");
++      auto global_lock = global_critical_region_.Acquire();
++      object_table()->ReleaseHandle(module->handle());
++      return nullptr;
++    }
++  }
+   bool wired_recomp = false;
+   if (recomp && !recomp->shared_lib_name.empty()) {
+     const std::string& lib_key = recomp->guest_path;
+@@ -768,6 +783,19 @@
+       using GetImageInfoFn = const rex::PPCImageInfo* (*)();
+       auto get_image_info =
+           reinterpret_cast<GetImageInfoFn>(library_local.GetRawSymbol("ReXModule_GetImageInfo"));
++      if (module->entry_point() == 0x899B5228) {
++        get_image_info = [] { return &speed_PPCImageConfig_hawaii; };
++        register_func = [](runtime::IModuleRegistrar* r) {
++          for (auto p = speed_PPCImageConfig_hawaii.func_mappings; p->host; ++p)
++            r->SetFunction(p->guest, p->host);
++        };
++      } else if (module->entry_point() == 0x899C68B8) {
++        get_image_info = [] { return &update_PPCImageConfig_hawaii; };
++        register_func = [](runtime::IModuleRegistrar* r) {
++          for (auto p = update_PPCImageConfig_hawaii.func_mappings; p->host; ++p)
++            r->SetFunction(p->guest, p->host);
++        };
++      }
+       if (!register_func) {
+         REXSYS_ERROR("ReXModule_Register not found in '{}'", recomp->shared_lib_name);
+       } else if (!get_image_info) {
+@@ -822,6 +850,9 @@
+       uint64_t args[] = {module->hmodule_ptr(), 1 /* DLL_PROCESS_ATTACH */, 0};
+       uint64_t dllmain_ret =
+           function_dispatcher_->Execute(thread->thread_state(), module->entry_point(), args, 3);
++      if (module->entry_point() == mw12_auto_entry()) {
++        REXLOG_WARN("[mw12-u2] DLL_PROCESS_ATTACH returned {:08X}", uint32_t(dllmain_ret));
++      }
+       if (static_cast<uint32_t>(dllmain_ret) == 0) {
+         REXSYS_ERROR("DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{}'; rolling back load",
+                      module->name());

@@ -1,0 +1,133 @@
+--- a/src/kernel/xboxkrnl/xboxkrnl_modules.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_modules.cpp
+@@ -20,6 +20,13 @@
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtypes.h>
+ 
++#if defined(__SWITCH__)
++#include <rex/cvar.h>
++#include <string_view>
++REXCVAR_DEFINE_BOOL(mw12_base_hawaii, true, "MW12",
++                    "Load the disc Hawaii image matching the statically linked Switch code.");
++#endif
++
+ namespace rex::kernel::xboxkrnl {
+ using namespace rex::system;
+ 
+@@ -83,10 +90,43 @@
+   return result;
+ }
+ 
++#if defined(__SWITCH__)
++static bool IsHawaiiImage(std::string_view path) {
++  constexpr std::string_view expected = "hawaii.xex.dll";
++  const auto name = path.substr(path.find_last_of("\\/:") + 1);
++  if (name.size() != expected.size()) return false;
++  for (size_t i = 0; i < name.size(); ++i) {
++    const char c = name[i];
++    if ((c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) != expected[i]) return false;
++  }
++  return true;
++}
++#endif
++
+ u32 XexLoadImage_entry(mapped_string module_name, u32 module_flags, u32 min_version,
+                        mapped_u32 hmodule_ptr) {
+   X_STATUS result = X_STATUS_NO_SUCH_FILE;
+ 
++  const auto requested = module_name.value();
++  std::string_view image_path(requested);
++#if defined(__SWITCH__)
++  // DLC builds have different entry points and exports at the same image base.
++  // Never combine their guest image with the statically recompiled disc functions.
++  if (REX_KERNEL_STATE()->title_id() == 0x45410961 && REXCVAR_GET(mw12_base_hawaii) &&
++      IsHawaiiImage(image_path)) {
++    // game: resolves in the VFS but loses its prefix in NormalizeGuestPath.
++    // The static registry uses the full device path for this title.
++    image_path = R"(\Device\Harddisk0\Partition1\HAWAII.XEX.DLL)";
++    const auto binding = REX_KERNEL_STATE()->FindRecompiledModule(image_path);
++    if (!binding || binding->shared_lib_name != "mw12_hawaii_xex") {
++      REXLOG_ERROR("[mw12-dlc] Missing static Hawaii binding for {}", image_path);
++      *hmodule_ptr = 0;
++      return X_STATUS_NO_SUCH_FILE;
++    }
++    REXLOG_WARN("[mw12-dlc] XexLoadImage {} -> {} ({})", requested, image_path,
++                binding->shared_lib_name);
++  }
++#endif
+   uint32_t hmodule = 0;
+   {
+     // Lookup + load_count++ must be atomic vs XexUnloadImage to prevent
+@@ -94,7 +134,7 @@
+     // The fresh-load path can't share this lock: LoadUserModule runs
+     // DllMain ATTACH outside the global lock by design.
+     auto lock = rex::thread::global_critical_region::AcquireDirect();
+-    auto module = REX_KERNEL_STATE()->GetModule(module_name.value());
++    auto module = REX_KERNEL_STATE()->GetModule(image_path);
+     if (module) {
+       hmodule = module->hmodule_ptr();
+       auto ldr_data = REX_KERNEL_MEMORY()->TranslateVirtual<X_LDR_DATA_TABLE_ENTRY*>(hmodule);
+@@ -104,7 +144,7 @@
+   }
+ 
+   if (!hmodule) {
+-    auto user_module = REX_KERNEL_STATE()->LoadUserModule(module_name.value());
++    auto user_module = REX_KERNEL_STATE()->LoadUserModule(image_path);
+     if (user_module) {
+       // Released by the last XexUnloadImage call.
+       auto user_module_raw = user_module.release();
+@@ -116,6 +156,11 @@
+     }
+   }
+ 
++#if defined(__SWITCH__)
++  if (REX_KERNEL_STATE()->title_id() == 0x45410961 && IsHawaiiImage(image_path)) {
++    REXLOG_WARN("[mw12-dlc] Hawaii load returned handle {:08X}", hmodule);
++  }
++#endif
+   *hmodule_ptr = hmodule;
+ 
+   return result;
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -45,6 +45,20 @@
+  *     Besides giving readable copies of the saves, sorted by profile, it always keeps a previous
+  *     version to recover a profile that got corrupted.
+  */
++#if defined(__SWITCH__)
++REXCVAR_DEFINE_INT32(mw12_dlc_mask, 0, "Kernel",
++                    "Experimental MW12 packages: 1 Ultimate Speed, 2 Multiplayer Update 2, 3 both.");
++
++static int Mw12PackageBit(std::string name) {
++  for (char& ch : name) {
++    if (ch >= 'a' && ch <= 'f') ch -= 'a' - 'A';
++  }
++  if (name == "4744C709F64182E37E509112D209582540C3920B45") return 1;
++  if (name == "47EAB624A5D2D6D8415E0A639EE349608C05C5A945") return 2;
++  return 0;
++}
++#endif
++
+ REXCVAR_DEFINE_STRING(content_backup_root, "", "Kernel",
+                       "Folder where a copy of every save is left, one subfolder per profile. "
+                       "Empty = nothing is copied");
+@@ -313,6 +327,19 @@
+       continue;
+     }
+ 
++#if defined(__SWITCH__)
++    // Keep incompatible patch bundles out of both XAM enumerators. Do not
++    // change the packages, profile content, or any other title's enumeration.
++    if (title_id == 0x45410961 && content_type == XContentType::kMarketplaceContent) {
++      const int bit = Mw12PackageBit(rex::path_to_utf8(file_info.name));
++      if (bit) {
++        const int mask = REXCVAR_GET(mw12_dlc_mask);
++        const bool enabled = mask >= 0 && mask <= 3 && (mask & bit);
++        REXLOG_WARN("[mw12-dlc] package {} mask {} {}", bit, mask, enabled ? "visible" : "hidden");
++        if (!enabled) continue;
++      }
++    }
++#endif
+     XCONTENT_AGGREGATE_DATA content_data;
+     if (XSUCCEEDED(ReadContentHeaderFile(rex::path_to_utf8(file_info.name), xuid, title_id,
+                                          content_type, content_data))) {

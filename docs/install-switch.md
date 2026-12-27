@@ -1,3 +1,5 @@
+> For the 0.2.5 installer and DLC packages, see the [release guide](../README.md). For the variant sources, see [0.2.5 build notes](../tools/switch/025/README.md). The instructions below document the original 0.2.0 build.
+
 # Install on Switch
 
 Use an extracted copy of the Xbox 360 edition of **Need for Speed: Most Wanted

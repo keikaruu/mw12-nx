@@ -1,0 +1,32 @@
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -744,6 +744,19 @@
+   // Wire recompiled code (if any) before publishing to user_modules_, so a
+   // failure in this block leaves no half-loaded entry behind.
+   auto recomp = FindRecompiledModule(path);
++  // The DLC-only NRO contains Update 2, not the retail or Update 1 code.
++  if (title_id() == 0x45410961 && module->is_dll_module() &&
++      NormalizeGuestPath(name) == "hawaii.xex.dll") {
++    const auto entry = module->entry_point();
++    REXLOG_WARN("[mw12-dlc-native] image={} entry={:08X} binding={}", path, entry,
++                recomp ? recomp->guest_path : "missing");
++    if (entry != 0x899C68B8 || !recomp || recomp->shared_lib_name != "mw12_hawaii_xex") {
++      REXLOG_ERROR("[mw12-dlc-native] Wrong Hawaii version. This build requires Multiplayer Update 2.");
++      auto global_lock = global_critical_region_.Acquire();
++      object_table()->ReleaseHandle(module->handle());
++      return nullptr;
++    }
++  }
+   bool wired_recomp = false;
+   if (recomp && !recomp->shared_lib_name.empty()) {
+     const std::string& lib_key = recomp->guest_path;
+@@ -822,6 +835,9 @@
+       uint64_t args[] = {module->hmodule_ptr(), 1 /* DLL_PROCESS_ATTACH */, 0};
+       uint64_t dllmain_ret =
+           function_dispatcher_->Execute(thread->thread_state(), module->entry_point(), args, 3);
++      if (module->entry_point() == 0x899C68B8) {
++        REXLOG_WARN("[mw12-dlc-native] Update 2 DLL_PROCESS_ATTACH returned {:08X}", uint32_t(dllmain_ret));
++      }
+       if (static_cast<uint32_t>(dllmain_ret) == 0) {
+         REXSYS_ERROR("DllMain(DLL_PROCESS_ATTACH) returned FALSE for '{}'; rolling back load",
+                      module->name());

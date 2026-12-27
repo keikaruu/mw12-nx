@@ -1,0 +1,286 @@
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -23,6 +23,9 @@
+ #include <rex/ui/virtual_key.h>
+ 
+ #include <switch.h>
++
++REXCVAR_DEFINE_INT32(input_hd_rumble_strength, 60, "Input",
++                    "HD Rumble intensity (0-100). Zero silences both bands.");
+ 
+ // Face buttons (1.0.1). By default each Switch button acts as the Xbox 360 button with the same
+ // letter: A accepts and B goes back, as in other Switch games. With true they go by position, as on
+@@ -220,6 +223,7 @@
+   bool vibration_sent = false;
+   uint16_t vibration_left = 0;
+   uint16_t vibration_right = 0;
++  int vibration_strength = 0;
+ };
+ 
+ SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
+@@ -531,6 +535,27 @@
+   return X_ERROR_SUCCESS;
+ }
+ 
++// XInput describes two motor speeds, not spatial positions. Keep both bands
++// audible to either hand, with a slight bass/treble bias on paired actuators.
++// A static soft knee preserves short pulses without requiring timer-driven IPC.
++static std::array<HidVibrationValue, 2> MixHdRumble(uint16_t heavy, uint16_t light,
++                                                    int strength, bool paired) {
++  std::array<HidVibrationValue, 2> values{};
++  const float gain = float(strength) / 100.0f;
++  const float bass = float(heavy) / 65535.0f;
++  const float detail = float(light) / 65535.0f;
++  const float low = gain * 0.38f * bass * (1.5f - 0.5f * bass);
++  const float high = gain * 0.21f * detail * (1.5f - 0.5f * detail);
++  for (size_t i = 0; i < values.size(); ++i) {
++    auto& v = values[i];
++    v.amp_low = low * (paired && i == 1 ? 0.78f : 1.0f);
++    v.amp_high = high * (paired && i == 0 ? 0.75f : 1.0f);
++    v.freq_low = v.amp_low > 0 ? 92.0f + 48.0f * bass : 160.0f;
++    v.freq_high = v.amp_high > 0 ? 210.0f + 96.0f * detail : 320.0f;
++  }
++  return values;
++}
++
+ X_RESULT SwitchInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   Slot* slot = FindSlot(id);
+@@ -579,30 +604,24 @@
+     slot->vibration_sent = false;  // new or reassigned controller: it needs the state sent
+   }
+ 
+-  // See the vibration_sent comment in Slot: same value as the last one sent, nothing to do.
+-  const uint16_t izquierdo = uint16_t(vibration->left_motor_speed);
+-  const uint16_t derecho = uint16_t(vibration->right_motor_speed);
+-  if (slot->vibration_sent && slot->vibration_left == izquierdo &&
+-      slot->vibration_right == derecho) {
++  const int strength = std::clamp<int>(REXCVAR_GET(input_hd_rumble_strength), 0, 100);
++  const uint16_t heavy = strength ? uint16_t(vibration->left_motor_speed) : 0;
++  const uint16_t light = strength ? uint16_t(vibration->right_motor_speed) : 0;
++  if (slot->vibration_sent && slot->vibration_left == heavy &&
++      slot->vibration_right == light && slot->vibration_strength == strength) {
+     return X_ERROR_SUCCESS;
+   }
+ 
+-  // XInput's left motor is the heavy low-frequency one, the right motor the
+-  // light high-frequency one.
+-  HidVibrationValue value{};
+-  value.amp_low = float(uint16_t(vibration->left_motor_speed)) / 65535.0f;
+-  value.freq_low = 160.0f;
+-  value.amp_high = float(uint16_t(vibration->right_motor_speed)) / 65535.0f;
+-  value.freq_high = 320.0f;
+-  std::array<HidVibrationValue, 2> values = {value, value};
++  auto values = MixHdRumble(heavy, light, strength, slot->vibration_count == 2);
+   if (R_FAILED(hidSendVibrationValues(slot->vibration_handles.data(), values.data(),
+                                       slot->vibration_count))) {
+     slot->vibration_sent = false;  // retried on the next call
+     return X_ERROR_FUNCTION_FAILED;
+   }
+   slot->vibration_sent = true;
+-  slot->vibration_left = izquierdo;
+-  slot->vibration_right = derecho;
++  slot->vibration_left = heavy;
++  slot->vibration_right = light;
++  slot->vibration_strength = strength;
+   return X_ERROR_SUCCESS;
+ }
+ 
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -1,3 +1,6 @@
++#include <cstddef>
++#include <spdlog/sinks/base_sink.h>
++extern "C" void Mw12SupportWrite(const char*, size_t);
+ /**
+  * @file        core/logging.cpp
+  * @brief       Logging infrastructure implementation
+@@ -152,6 +155,20 @@
+  * fflush hands the bytes to the FS service, but after a hard power-off the SD showed garbage where the last
+  * second of lines should have been: the data had not been committed to the card.
+  */
++class SupportSink final : public spdlog::sinks::base_sink<std::mutex> {
++  unsigned remaining = 32;
++  void sink_it_(const spdlog::details::log_msg& msg) override {
++    if (msg.level < spdlog::level::critical) {
++      if (!remaining) return;
++      --remaining;
++    }
++    spdlog::memory_buf_t line;
++    formatter_->format(msg, line);
++    if (line.size() > 1024) { line.resize(1024); line.data()[1023] = '\n'; }
++    Mw12SupportWrite(line.data(), line.size());
++  }
++  void flush_() override {}
++};
+ class SyncedFileSink final : public spdlog::sinks::base_sink<std::mutex> {
+  public:
+   explicit SyncedFileSink(const std::string& path) : file_(std::fopen(path.c_str(), "wb")) {}
+@@ -344,6 +361,9 @@
+   }
+ 
+   // File sink (rotating) with sequential naming fallback
++  g_file_sink = std::make_shared<SupportSink>();
++  g_file_sink->set_level(spdlog::level::err);
++  g_file_sink->set_pattern("[%H:%M:%S] [%l] [%n] %v");
+   std::string resolved_path;
+ #if REX_PLATFORM_SWITCH
+   if (!resolved_path.empty() && REXCVAR_GET(log_flush_every_line)) {
+--- a/src/core/exception_handler_switch.cpp
++++ b/src/core/exception_handler_switch.cpp
+@@ -40,7 +40,7 @@
+  *
+  *  3. SEH, if in use. See seh_switch.cpp.
+  *
+- *  4. Fatal: registers, address and stack to <NRO folder>/logs/rex/rex_crash.log, and
++ *  4. Fatal: registers, address and stack to <NRO folder>/logs/rex/mw12.log, and
+  *     error 2345-0102 on screen.
+  *
+  * Faults on several threads at once, and why they broke the game
+@@ -56,7 +56,7 @@
+  * Measured on the console while loading a race: two threads inside the handler with
+  * their sp 0xD0 apart, one waiting for the guest memory lock and the other with a
+  * mutex pointer turned into 1. The latter killed the process (report in
+- * rex_crash.log, 2345-0102).
++ * mw12.log, 2345-0102).
+  *
+  * Fix: REX_EXC_RANURAS stack + dump sets. The entry takes a free one with
+  * ldaxr/stlxr, points the dump and sp at it, and stores the slot number in pad[0] of
+@@ -374,7 +374,7 @@
+  * NFSMW's first boot went back to the HOME menu right after creating the GPU threads: no error on
+  * screen, no Atmosphere report and the log cut off abruptly. The previous stop (a brk inside the
+  * handler, with the data in x24..x27 for the report) left nothing to read. So the fault is written
+- * right here, to <NRO folder>/logs/rex/rex_crash.log.
++ * right here, to <NRO folder>/logs/rex/mw12.log.
+  *
+  * It is written with the fs service directly, not with stdio: the faulting thread may have been left
+  * halfway inside newlib, holding its locks.
+@@ -452,9 +452,9 @@
+   // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup, without allocating here).
+   // If that path cannot be translated, the default one.
+   char ruta[FS_MAX_PATH];
+-  std::snprintf(ruta, sizeof(ruta), "%srex_crash.log", RexSwitchLogDir());
++  std::snprintf(ruta, sizeof(ruta), "%smw12.log", RexSwitchLogDir());
+   if ((fsdevTranslatePath(ruta, &fs, path) < 0 || !fs) &&
+-      (fsdevTranslatePath("sdmc:/switch/rex_crash.log", &fs, path) < 0 || !fs)) {
++      (fsdevTranslatePath("sdmc:/switch/mw12.log", &fs, path) < 0 || !fs)) {
+     return;
+   }
+   fsFsCreateFile(fs, path, 0, 0);  // fails if it already exists, which is fine
+@@ -470,8 +470,85 @@
+ 
+ }  // namespace
+ 
++extern "C" void Mw12SupportWrite(const char* data, size_t len) {
++  WriteCrashFile(data, len);
++}
++
+ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx,
+-                                  uint64_t stack, uint64_t pc) {}
++                                  uint64_t stack, uint64_t pc) {
++  // A second fault while the first is being written (on this thread or another)
++  // does not write: the first one is what explains what happened.
++  static std::atomic_flag busy = ATOMIC_FLAG_INIT;
++  if (busy.test_and_set()) {
++    return;
++  }
++  static CrashBuf b;
++  b.len = 0;
++
++  const uint64_t base = reinterpret_cast<uint64_t>(&_start);
++  uint64_t text_lo = base, text_hi = base;
++  MemoryInfo mi;
++  if (QueryReadable(base, 4, &mi)) {
++    text_lo = mi.addr;
++    text_hi = mi.addr + mi.size;
++  }
++  u64 tid = 0;
++  svcGetThreadId(&tid, CUR_THREAD_HANDLE);
++
++  Append(b, "==== %s ====\n", reason ? reason : "?");
++  Append(b, "thread %" PRIu64 ", image 0x%016" PRIx64 " (code up to 0x%016" PRIx64 ")\n", tid,
++         base, text_hi);
++  Append(b, "pc 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", pc, pc - base);
++
++  if (ctx) {
++    const uint32_t esr = ctx->esr;
++    Append(b, "lr 0x%016" PRIx64 " = image+0x%" PRIx64 "\n", ctx->lr.x, ctx->lr.x - base);
++    Append(b, "esr 0x%08x (EC 0x%02x)  far 0x%016" PRIx64 "  error_desc 0x%x  pstate 0x%08x\n",
++           esr, esr >> 26, ctx->far.x, ctx->error_desc, ctx->pstate);
++    if (QueryReadable(pc, 4, &mi) && (mi.perm & Perm_X)) {
++      Append(b, "instruction 0x%08x\n", *reinterpret_cast<const uint32_t*>(pc));
++    }
++    MemoryInfo fm;
++    u32 page_info = 0;
++    if (R_SUCCEEDED(svcQueryMemory(&fm, &page_info, ctx->far.x))) {
++      Append(b,
++             "far in region 0x%016" PRIx64 "+0x%" PRIx64 " type 0x%x permissions 0x%x\n",
++             fm.addr, fm.size, fm.type, fm.perm);
++    }
++    const uint64_t gm = reinterpret_cast<uint64_t>(RexGmBase());
++    if (gm && ctx->far.x >= gm && ctx->far.x < gm + RexGmSize()) {
++      Append(b, "far inside guest memory: 0x%08" PRIx64 "\n", ctx->far.x - gm);
++    }
++    for (int i = 0; i < 29; ++i) {
++      Append(b, "x%-2d 0x%016" PRIx64 "%s", i, ctx->cpu_gprs[i].x, (i % 3 == 2) ? "\n" : "  ");
++    }
++    Append(b, "fp  0x%016" PRIx64 "  sp  0x%016" PRIx64 "\n", ctx->fp.x, ctx->sp.x);
++  }
++
++  // Frame chain: the ELF keeps x29 as the frame pointer (the Atmosphere report of
++  // the first abort walked it completely). More reliable than the scan below,
++  // which remains as a fallback for when the chain breaks.
++  Append(b, "frame chain:\n");
++  uint64_t frame = ctx ? ctx->fp.x : stack;
++  for (int i = 0; i < 40 && (frame & 7) == 0 && QueryReadable(frame, 16, &mi); ++i) {
++    const uint64_t next = reinterpret_cast<const uint64_t*>(frame)[0];
++    const uint64_t ret = reinterpret_cast<const uint64_t*>(frame)[1];
++    if (ret >= text_lo && ret < text_hi) {
++      Append(b, "  #%02d image+0x%" PRIx64 "\n", i, ret - base);
++    } else {
++      Append(b, "  #%02d 0x%016" PRIx64 "\n", i, ret);
++    }
++    if (next <= frame) {
++      break;
++    }
++    frame = next;
++  }
++
++  ScanStack(b, ctx ? ctx->sp.x : stack, base, text_lo, text_hi);
++  Append(b, "\n");
++  WriteCrashFile(b.data, b.len);
++  busy.clear();
++}
+ 
+ namespace rex::arch {
+ 
+@@ -922,7 +999,7 @@
+   }
+ 
+   // --- 4. fatal --------------------------------------------------------------
+-  // The report goes to <NRO folder>/logs/rex/rex_crash.log. diagAbortWithResult is a system call,
++  // The report goes to <NRO folder>/logs/rex/mw12.log. diagAbortWithResult is a system call,
+   // not another exception: it ends with error 2345-0102.
+   (void)far;
+   (void)esr;
+--- a/src/ui/switch_crash_hooks.c
++++ b/src/ui/switch_crash_hooks.c
+@@ -86,5 +86,18 @@
+  */
+ __attribute__((constructor(101)))
+ static void RexSwitchCrashHooksInit(void) {
++    RexSwitchInitLogDir();
++    char path[FS_MAX_PATH];
++    int n = snprintf(path, sizeof(path), "%smw12.log", RexSwitchLogDir());
++    if (n > 0 && (size_t)n < sizeof(path)) {
++        struct stat st;
++        const char* mode = stat(path, &st) == 0 && st.st_size >= 131072 ? "wb" : "ab";
++        FILE* file = fopen(path, mode);
++        if (file) {
++            fprintf(file, "\n==== MW12 NX 0.2.5-U4R | boot %llu ====\n",
++                    (unsigned long long)armGetSystemTick());
++            fclose(file);
++        }
++    }
+     atexit(RexSwitchExitHook);
+ }

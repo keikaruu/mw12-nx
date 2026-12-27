@@ -165,11 +165,13 @@ class PipelineCache {
   FILE* disk_file_ = nullptr;                              // appended to; disk_mutex_
   uint64_t disk_hits_ = 0, disk_misses_ = 0;               // disk_mutex_
   void LoadDiskShaders();
-  bool FindDiskShader(uint64_t key, DiskShader& out);
+  const DiskShader* FindDiskShader(uint64_t key);
   void StoreDiskShader(uint64_t key, const DiskShader& shader);
 #endif
   std::unordered_map<const ShaderLibrary::Shader*, VkShaderModule> modules_;
   std::unordered_map<uint64_t, gpu::PipelineHandle> pipelines_;
+  // Record-thread only. A template owns its key until Get replaces it or shutdown clears it.
+  const DrawTemplate* last_template_ = nullptr;
   uint64_t last_pipeline_hash_ = 0;  // Get: the last key found compiled, and its pipeline
   gpu::PipelineHandle last_pipeline_{};
   alignas(8) unsigned char last_pipeline_key_[512] = {};  // that pipeline's key
@@ -185,6 +187,7 @@ class PipelineCache {
   std::condition_variable pipeline_cv_;
   std::deque<PipelineJob> pipeline_jobs_;
   std::vector<std::pair<uint64_t, gpu::PipelineHandle>> pipelines_done_;
+  decltype(pipelines_done_) completed_batch_;  // record thread only
   std::atomic<bool> pipelines_done_ready_{false};  // pipelines_done_ has entries: Get locks only then
   bool pipeline_worker_stop_ = false;
   std::thread pipeline_worker_;

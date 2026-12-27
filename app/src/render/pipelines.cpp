@@ -231,28 +231,27 @@ void PipelineCache::LoadDiskShaders() {
               from_legacy ? "migrated compatible legacy cache" : "valid", disk_file_ ? "" : ", CANNOT WRITE");
 }
 
-bool PipelineCache::FindDiskShader(uint64_t key, DiskShader& out) {
+// Records are immutable during play. unordered_map rehash preserves pointers,
+// and Shutdown joins the compiler before clearing the cache.
+const PipelineCache::DiskShader* PipelineCache::FindDiskShader(uint64_t key) {
   std::lock_guard<std::mutex> lock(disk_mutex_);
   const auto it = disk_shaders_.find(key);
   if (it == disk_shaders_.end()) {
     ++disk_misses_;
-    return false;
+    return nullptr;
   }
   ++disk_hits_;
-  out = it->second;
-  return true;
+  return &it->second;
 }
 
 void PipelineCache::StoreDiskShader(uint64_t key, const DiskShader& shader) {
-  {std::lock_guard<std::mutex> lock(disk_mutex_);
-  if (!disk_shaders_.emplace(key, shader).second) {
-    return;
-  }
-  }
-  if(defer_disk_){
+  {
     std::lock_guard<std::mutex> lock(disk_mutex_);
-    pending_disk_keys_.push_back(key);
-    return;
+    if (!disk_shaders_.try_emplace(key, shader).second) return;
+    if (defer_disk_) {
+      pending_disk_keys_.push_back(key);
+      return;
+    }
   }
   std::lock_guard<std::mutex> io(disk_io_mutex_);
   if (disk_file_) {
@@ -277,6 +276,11 @@ void PipelineCache::Initialize(gpu::Bindings* bindings, VkShaderModule rect_list
   bindings_ = bindings;
   rect_list_gs_ = rect_list_gs;
 #if defined(MW12_DEKO3D)
+  pipelines_.reserve(4096);
+  pipelines_pending_.reserve(256);
+  deko_pipelines_.reserve(4096);
+  pipelines_done_.reserve(64);
+  completed_batch_.reserve(64);
   LoadDiskShaders();
 #endif
 #if !defined(MW12_DEKO3D)
@@ -326,6 +330,9 @@ void PipelineCache::Shutdown() {
   }
   pipelines_done_.clear();
   SavePipelineCache();
+  last_template_ = nullptr;
+  last_pipeline_ = {};
+  last_pipeline_hash_ = 0;
   draw_templates_.reset();
 #if defined(MW12_DEKO3D)
   pipelines_.clear();
@@ -416,19 +423,24 @@ void PipelineCache::LatchDrawTemplates(int mode, uint64_t frame) {
 }
 
 gpu::PipelineHandle PipelineCache::Get(const PipelineKey& key, const uint32_t* fetch_codes, uint64_t draw_position) {
-  if (!pipelines_pending_.empty() && pipelines_done_ready_.exchange(false, std::memory_order_acquire)) {
-    // Pipelines the worker finished (locked only when there are some: every draw locked while any was pending).
-    std::lock_guard<std::mutex> lock(pipeline_mutex_);
-    for (const auto& [hash, pipeline] : pipelines_done_) {
+  if (pipelines_done_ready_.load(std::memory_order_acquire)) {
+    {
+      std::lock_guard<std::mutex> lock(pipeline_mutex_);
+      completed_batch_.swap(pipelines_done_);
+      pipelines_done_ready_.store(false, std::memory_order_relaxed);
+    }
+    // Hash table growth and node allocation must not block worker publication.
+    for (const auto& [hash, pipeline] : completed_batch_) {
       pipelines_[hash] = pipeline;
       pipelines_pending_.erase(hash);
     }
-    pipelines_done_.clear();
+    completed_batch_.clear();
   }
   // Consecutive draws mostly share a pipeline: the last key compared as bytes (vector loads) before any hashing
   // (the FNV chain over the ~340-byte key is ~43 dependent multiplies a draw), then the map.
   static_assert(sizeof(key) <= sizeof(last_pipeline_key_));
-  if (last_pipeline_ && std::memcmp(&key, last_pipeline_key_, sizeof(key)) == 0) {
+  const void* previous = last_template_ ? static_cast<const void*>(&last_template_->key) : last_pipeline_key_;
+  if (last_pipeline_ && std::memcmp(&key, previous, sizeof(key)) == 0) {
     return last_pipeline_;
   }
   DrawTemplate* candidate = nullptr;
@@ -444,7 +456,7 @@ gpu::PipelineHandle PipelineCache::Get(const PipelineKey& key, const uint32_t* f
       if (draw_template_mode_ == 1) {
         last_pipeline_ = candidate->pipeline;
         last_pipeline_hash_ = candidate->hash;
-        std::memcpy(last_pipeline_key_, &key, sizeof(key));
+        last_template_ = candidate;
         return last_pipeline_;
       }
       expected = candidate->pipeline;
@@ -466,16 +478,21 @@ gpu::PipelineHandle PipelineCache::Get(const PipelineKey& key, const uint32_t* f
       std::memcpy(&candidate->key, &key, sizeof(key));
       candidate->pipeline = pipeline;
     }
+    if (pipeline) {
+      // A template hit or fill already has the full key. Only untemplated
+      // draws need a private copy. Null/pending results preserve the last hit.
+      last_template_ = candidate;
+      if (!candidate) std::memcpy(last_pipeline_key_, &key, sizeof(key));
+      last_pipeline_ = pipeline;
+      last_pipeline_hash_ = hash;
+    }
     return pipeline;
   };
   if (hash == last_pipeline_hash_ && last_pipeline_) {
-    std::memcpy(last_pipeline_key_, &key, sizeof(key));
     return remember(last_pipeline_);
   }
   if (auto it = pipelines_.find(hash); it != pipelines_.end()) {
-    last_pipeline_hash_ = hash;
-    last_pipeline_ = it->second;
-    std::memcpy(last_pipeline_key_, &key, sizeof(key));
+
     return remember(it->second);
   }
   if (pipelines_pending_.count(hash)) {
@@ -825,13 +842,14 @@ gpu::PipelineHandle PipelineCache::CreateDekoPipeline(const PipelineKey& key, co
     const auto* loaded = static_cast<const LoadedShader*>(stage ? key.nir_pixel : key.nir_vertex);
     // From the disk cache, else translated and compiled (and stored).
     const uint64_t disk_key = DiskShaderKey(stage, loaded->code, nir_key);
-    DiskShader shader;
-    if (!FindDiskShader(disk_key, shader)) {
+    const auto* cached_shader = FindDiskShader(disk_key);
+    DiskShader fresh_shader;
+    if (!cached_shader) {
       NirTranslation nir = TranslateXenosToNir(stage, loaded->code.data(), uint32_t(loaded->code.size()), nir_key);
       if (!nir.shader) {
         return skip(std::string(stage ? "pixel" : "vertex") + " shader not translated: " + nir.error);
       }
-      shader.outputs_written = NirOutputsWritten(nir.shader);
+      fresh_shader.outputs_written = NirOutputsWritten(nir.shader);
       DekoShaderBinary binary;
       std::string error;
       const bool compiled = CompileDekoShader(nir.shader, binary, error);
@@ -839,26 +857,29 @@ gpu::PipelineHandle PipelineCache::CreateDekoPipeline(const PipelineKey& key, co
       if (!compiled) {
         return skip(std::string(stage ? "pixel" : "vertex") + " shader not compiled: " + error);
       }
-      shader.control = std::move(binary.control);
-      shader.code = std::move(binary.code);
-      shader.interpolators_read = binary.interpolators_read;
-      StoreDiskShader(disk_key, shader);
+      fresh_shader.control = std::move(binary.control);
+      fresh_shader.code = std::move(binary.code);
+      fresh_shader.interpolators_read = binary.interpolators_read;
+      StoreDiskShader(disk_key, fresh_shader);
     }
+    const auto& shader = cached_shader ? *cached_shader : fresh_shader;
     if (stage == 0 && key.rect_list) {
       // Rectangle lists: a geometry shader for this vertex shader's outputs (cached as stage 2 by those outputs).
       const std::vector<uint32_t> outputs{uint32_t(shader.outputs_written), uint32_t(shader.outputs_written >> 32)};
       const uint64_t gs_key = DiskShaderKey(2, outputs, NirShaderKey{});
-      DiskShader gs;
-      if (!FindDiskShader(gs_key, gs)) {
+      const auto* cached_gs = FindDiskShader(gs_key);
+      DiskShader fresh_gs;
+      if (!cached_gs) {
         DekoShaderBinary binary;
         std::string gs_error;
         if (!BuildRectListGeometryShader(shader.outputs_written, binary, gs_error)) {
           return skip("rect list geometry shader: " + gs_error);
         }
-        gs.control = std::move(binary.control);
-        gs.code = std::move(binary.code);
-        StoreDiskShader(gs_key, gs);
+        fresh_gs.control = std::move(binary.control);
+        fresh_gs.code = std::move(binary.code);
+        StoreDiskShader(gs_key, fresh_gs);
       }
+      const auto& gs = cached_gs ? *cached_gs : fresh_gs;
       if (!vk_.LoadShader(gs.code.data(), uint32_t(gs.code.size()), gs.control.data(), pipeline->shaders[2])) {
         return skip("no shader memory");
       }

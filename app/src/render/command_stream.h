@@ -184,7 +184,9 @@ class CommandStream {
   void TakeWritten(F&& fn) {
     for (uint32_t i = 0; i < written_count_; ++i) {
       const uint32_t index = written_[i];
-      written_bits_[index >> 6] &= ~(uint64_t(1) << (index & 63));
+      // Drain the entire list on the producer thread. The callback only
+      // consumes deltas, so no outstanding bit in this word must survive.
+      written_bits_[index >> 6] = 0;
       fn(index, registers_[index]);
     }
     written_count_ = 0;

@@ -31,7 +31,7 @@ class PacketQueue {
   // the queue is full; nullptr once stopped.
   void* Begin(uint32_t bytes, bool wait = true) {
     uint64_t position = producer_head_;
-    uint32_t offset = uint32_t(position % size_);
+    uint32_t offset = Offset(position);
     uint32_t needed = bytes;
     if (size_ - offset < bytes) {
       needed += size_ - offset;  // a wrap record fills the rest of the ring
@@ -79,7 +79,7 @@ class PacketQueue {
       batching_ = false;
       wake = true;
     }
-    if (!batching_ || wake) Publish(wake);
+    if (!batching_ || wake) PublishAdvanced(wake);
   }
 
   void BeginBatch(uint32_t minimum_backlog = 0) {
@@ -103,6 +103,10 @@ class PacketQueue {
  private:
   void Publish(bool wake) {
     if (!wake && producer_head_ == head_.load(std::memory_order_relaxed)) return;
+    PublishAdvanced(wake);
+  }
+  // End always advances by at least one header. No need to reload the old head.
+  void PublishAdvanced(bool wake) {
     head_.store(producer_head_, std::memory_order_seq_cst);
     if (batch_records_) {
       saved_publications_ += batch_records_ - 1;
@@ -123,7 +127,7 @@ class PacketQueue {
       if (tail == head_cache_ && tail == (head_cache_ = head_.load(std::memory_order_acquire))) {
         return nullptr;
       }
-      const auto* header = reinterpret_cast<const PacketHeader*>(Bytes() + uint32_t(tail % size_));
+      const auto* header = reinterpret_cast<const PacketHeader*>(Bytes() + Offset(tail));
       next_tail = tail + header->bytes;
       if (header->type) {
         return header;
@@ -161,10 +165,15 @@ class PacketQueue {
     cv_.notify_one();
   }
 
+  // The 4 MiB ring wraps by masking. Keep arbitrary capacities valid for tests.
+  uint32_t Offset(uint64_t cursor) const {
+    return (size_ & (size_ - 1)) == 0 ? uint32_t(cursor) & (size_ - 1) : uint32_t(cursor % size_);
+  }
   const uint32_t size_;
   std::unique_ptr<uint64_t[]> data_;
   alignas(64) std::atomic<uint64_t> head_{0};
-  uint64_t producer_head_ = 0;
+  // Keep producer-only updates off the line the consumer polls.
+  alignas(64) uint64_t producer_head_ = 0;
   bool batching_ = false;
   bool protect_batch_latency_ = false;
   uint32_t batch_records_ = 0;

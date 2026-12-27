@@ -1,0 +1,365 @@
+--- a/app/src/audio_dsp.cpp
++++ b/app/src/audio_dsp.cpp
+@@ -1,3 +1,4 @@
++extern "C" bool mw12_dlc_dsp_enabled();
+ // Hot DSP functions of the game's audio mixer, written natively.
+ //
+ // On the console the mixer thread (guest code, ~75% of a core) spent ~28% of its time in one function, a biquad
+@@ -25,19 +26,18 @@
+ #include <rex/logging.h>
+ #include <rex/ppc.h>
+ 
+-REXCVAR_DEFINE_BOOL(mw12_native_voice_block, false, "MW12",
+-                    "Use the native audio voice-block dispatcher");
++REXCVAR_DECLARE(bool, mw12_native_voice_block);
+ 
+ extern "C" void __imp__sub_898A6798(PPCContext& __restrict, uint8_t*);
+ extern "C" void sub_89896898(PPCContext& __restrict, uint8_t*);
+ extern "C" void sub_89885D30(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_89884F90(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_8989F5B8(PPCContext& __restrict, uint8_t*);
+ extern "C" void __imp__sub_89885DF0(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_8987F0C0(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_898996E8(PPCContext& __restrict, uint8_t*);
+ extern "C" void __imp__sub_89878860(PPCContext& __restrict, uint8_t*);
+ extern "C" void __imp__sub_8987F1F0(PPCContext& __restrict, uint8_t*);
+ extern "C" void __imp__sub_89885A30(PPCContext& __restrict, uint8_t*);
+-extern "C" void __imp__sub_8987E3B8(PPCContext& __restrict, uint8_t*);
++extern "C" void __imp__sub_898989E0(PPCContext& __restrict, uint8_t*);
+ 
+ namespace {
+ 
+@@ -46,7 +46,7 @@
+     const char* v = std::getenv("MW12_DSP_RECOMPILED");
+     return v && *v == '1';
+   }();
+-  return on;
++  return on || !mw12_dlc_dsp_enabled();
+ }
+ 
+ bool Verify() {
+@@ -115,10 +115,10 @@
+ };
+ 
+ /*
+- * sub_89884F90(state r3, out r4, in r5, coefficients r6, count r7): a biquad in direct form I over count samples
++ * sub_8989F5B8(state r3, out r4, in r5, coefficients r6, count r7): a biquad in direct form I over count samples
+  * (big-endian floats), 8 per step; counts that are not a multiple of 8 go to the generic sub_89884EF0.
+  * Coefficients: a1, a2, b0, b1, b2; state: x[-1], x[-2], y[-1], y[-2]; k is a constant added to the feed-forward
+- * part (the guest's [0x88F55BA8]). The operations are those of the guest code, in its order:
++ * part (the guest's [0x88F57E68]). The operations are those of the guest code, in its order:
+  *   ff[n] = ((x[n-1]*b1 + x[n-2]*b2) + x[n]*b0) + k   (n >= 2; n = 0 and 1 are grouped differently)
+  *   y[n]  = (ff[n] - y[n-1]*a1) - y[n-2]*a2
+  * Each step reads its 8 inputs before writing its 8 outputs (in place works, as in the guest).
+@@ -155,7 +155,7 @@
+   StoreF(state + 12, y2);
+ }
+ 
+-constexpr uint32_t kBiquadConstant = 0x88F55BA8;
++constexpr uint32_t kBiquadConstant = 0x88F57E68;
+ 
+ // MW12_VERIFY_DSP: the recompiled function's results against both native versions.
+ void VerifyBiquad(PPCContext& ctx, uint8_t* base) {
+@@ -166,7 +166,7 @@
+   std::vector<uint8_t> in_before(Guest(base, in), Guest(base, in) + bytes), out_before(Guest(base, out), Guest(base, out) + bytes);
+   uint8_t state_before[16];
+   std::memcpy(state_before, Guest(base, state), 16);
+-  __imp__sub_89884F90(ctx, base);
++  __imp__sub_8989F5B8(ctx, base);
+   std::vector<uint8_t> want_out(Guest(base, out), Guest(base, out) + bytes);
+   uint8_t want_state[16];
+   std::memcpy(want_state, Guest(base, state), 16);
+@@ -273,7 +273,7 @@
+ }
+ 
+ /*
+- * sub_8987F0C0(dst r3, src r4, count r6 floats, gain f1): dst[i] = src[i] * gain (3 % of the mixer thread). The guest
++ * sub_898996E8(dst r3, src r4, count r6 floats, gain f1): dst[i] = src[i] * gain (3 % of the mixer thread). The guest
+  * uses vmulfp, 32 floats a step, on buffers aligned to 128 bytes with count a multiple of 64, else fmuls: one
+  * rounding either way, so the native version matches bit for bit.
+  */
+@@ -298,7 +298,7 @@
+   const float gain = float(ctx.f1.f64);
+   const size_t bytes = size_t(count) * 4;
+   std::vector<uint8_t> dst_before(Guest(base, dst), Guest(base, dst) + bytes), src_before(Guest(base, src), Guest(base, src) + bytes);
+-  __imp__sub_8987F0C0(ctx, base);
++  __imp__sub_898996E8(ctx, base);
+   std::vector<uint8_t> got = dst_before;
+   if (src == dst) {
+     got = src_before;
+@@ -490,7 +490,7 @@
+ }
+ 
+ /*
+- * sub_8987E3B8(filter r3, voice r4): a 4th-order IIR (5 feed-forward, 4 feedback taps) over 256 samples of each of
++ * sub_898989E0(filter r3, voice r4): a 4th-order IIR (5 feed-forward, 4 feedback taps) over 256 samples of each of
+  * the filter's channels ([filter+40]), from the voice's buffer [voice+30860] into [voice+30864]; the two buffer
+  * pointers are swapped afterwards (ping-pong). Buffer descriptor: data at +4, channel stride in floats at +14 (u16).
+  * Filter: b0..b4 at 0..16, a1..a4 at 24..36; per channel 20 bytes of history at [filter+44] (u16 offset; inputs,
+@@ -593,7 +593,7 @@
+   IirSnapshot native;
+   for (const auto& [p, bytes] : before.ranges) native.Add(p, bytes.size());
+   before.Restore();
+-  __imp__sub_8987E3B8(ctx, base);
++  __imp__sub_898989E0(ctx, base);
+   static std::atomic<uint64_t> calls{0}, differed{0};
+   const bool same = native.Matches();
+   differed += same ? 0 : 1;
+@@ -602,171 +602,10 @@
+   }
+ }
+ 
+-// The generated timer leaf only reads the guest timebase. Disabled start probes
+-// leave r3 alone, while disabled end probes also supply zero in r3.
+-uint32_t VoiceProfileTick(PPCContext& ctx, uint8_t* base, uint32_t mask, bool end) {
+-  const uint32_t profile = REX_LOAD_U32(0x89BC54A0u);
+-  if (profile && !(REX_LOAD_U32(profile + 340) & mask)) {
+-    ctx.r3.u64 = REX_QUERY_TIMEBASE();
+-    return ctx.r3.u32;
+-  }
+-  if (end) {
+-    ctx.r3.u64 = 0;
+-  }
+-  return 0;
+-}
+-
+-void MixVoiceBlock(PPCContext& ctx, uint8_t* base) {
+-  constexpr uint32_t kBlockProfile = 8, kVoiceProfile = 4, kEffectProfile = 1;
+-  constexpr uint32_t kBlock = 30872, kBlockTime = 30876;
+-  constexpr uint32_t kScratchOwner = 30856, kScratchFirst = 30860;
+-  constexpr uint32_t kBlockHeader = 30848, kScratchGain = 30888;
+-  constexpr uint32_t kSamples = 256;
+-  const uint64_t mixer_arg = ctx.r3.u64;
+-  const uint32_t mixer = ctx.r3.u32, block = ctx.r4.u32;
+-
+-  // Keep the original frame layout for the calls that still run guest code.
+-  const uint32_t sp = ctx.r1.u32 - 240;
+-  REX_STORE_U64(ctx.r1.u32 - 144, 0);
+-  REX_STORE_U64(ctx.r1.u32 - 136, 0);
+-  REX_STORE_U64(ctx.r1.u32 - 128, 0);
+-  REX_STORE_U32(sp, ctx.r1.u32);
+-  ctx.r1.u32 = sp;
+-
+-  const uint32_t block_start = VoiceProfileTick(ctx, base, kBlockProfile, false);
+-  REX_STORE_U32(mixer + kBlock, block);
+-  for (uint32_t i = 0; i < 3; ++i) {
+-    REX_LOOP_BARRIER();
+-    ctx.r10.u64 = REX_LOAD_U32(mixer + kScratchOwner);
+-    ctx.r9.u64 = kSamples;
+-    ctx.r8.u64 = REX_LOAD_U32(mixer + i * 4);
+-    ctx.r7.u64 = REX_LOAD_U32(mixer + 12 + i * 4);
+-    ctx.r6.u64 = REX_LOAD_U32(ctx.r10.u32 + 304) & 0xff;
+-    const uint32_t descriptor = ctx.r7.u32;
+-    REX_STORE_U32(descriptor, ctx.r10.u32);
+-    REX_STORE_U16(descriptor + 12, 0);
+-    REX_STORE_U16(descriptor + 14, kSamples);
+-    REX_STORE_U8(descriptor + 16, ctx.r6.u8);
+-    REX_STORE_U32(descriptor + 4, ctx.r8.u32);
+-    REX_STORE_U32(mixer + kScratchFirst + i * 4, descriptor);
+-  }
+-
+-  ctx.r10.u64 = REX_LOAD_U32(mixer + kBlock);
+-  const uint32_t first = REX_LOAD_U16(block + 42);
+-  const uint32_t count = REX_LOAD_U16(ctx.r10.u32 + 40);
+-  uint64_t status = 0;
+-  if (count) {
+-    const float time_scale = LoadF(Guest(base, 0x88F082ACu));
+-    const float reset_gain = LoadF(Guest(base, 0x88F00DF0u));
+-    const float scratch_gain = LoadF(Guest(base, 0x88F00BBCu));
+-    ctx.r9.s64 = ctx.r10.s64 = -1997537280;  // lis r9/r10,0x88F0
+-
+-    for (uint32_t i = first; i < first + count; ++i) {
+-      REX_LOOP_BARRIER();
+-      const uint32_t current_block = REX_LOAD_U32(mixer + kBlock);
+-      ctx.r10.u64 = REX_LOAD_U32(current_block + 8);
+-      const uint32_t entry = ctx.r10.u32 + i * 8;
+-      const uint32_t voice_start = VoiceProfileTick(ctx, base, kVoiceProfile, false);
+-      const uint32_t voice = REX_LOAD_U32(entry);
+-      const uint32_t effects = REX_LOAD_U32(voice + 24);
+-      REX_STORE_U32(voice + 76, 0);
+-      StoreF(Guest(base, mixer + kScratchGain), scratch_gain);
+-      const uint32_t decode_index = REX_LOAD_U8(voice + 90);
+-      REX_STORE_U8(voice + 96, 0);
+-
+-      uint32_t effect_index = 0;
+-      status = 1;
+-      if (decode_index < 255) {
+-        const uint32_t input_block = REX_LOAD_U32(mixer + kBlock);
+-        ctx.r6.u64 = voice;
+-        ctx.r5.u64 = entry;
+-        ctx.r4.u64 = effects;
+-        ctx.r3.u64 = mixer_arg;
+-        REX_STORE_U64(mixer + kBlockHeader, REX_LOAD_U64(input_block));
+-        sub_89896898(ctx, base);
+-        effect_index = REX_LOAD_U8(voice + 90) + 1u;
+-        status = ctx.r3.u64;
+-      }
+-      const uint32_t input_block = REX_LOAD_U32(mixer + kBlock);
+-      REX_STORE_U64(mixer + kBlockHeader, REX_LOAD_U64(input_block));
+-
+-      if (uint32_t(status) == 1) {
+-        for (; effect_index < REX_LOAD_U8(voice + 88); ++effect_index) {
+-          REX_LOOP_BARRIER();
+-          const uint32_t effect_start = VoiceProfileTick(ctx, base, kEffectProfile, false);
+-          const uint32_t effect = REX_LOAD_U32(voice + (26 + effect_index) * 4);
+-          ctx.r4.u64 = mixer_arg;
+-          ctx.r3.u64 = effect;
+-          REX_STORE_U32(effect + 4, 0);
+-          const uint32_t effect_type = REX_LOAD_U32(effects + effect_index * 8);
+-          const uint32_t previous_count = REX_LOAD_U8(voice + 89);
+-          ctx.r9.u64 = uint64_t(previous_count) - effect_index;
+-          ctx.r10.u64 = REX_LOAD_U32(effect_type + 8);
+-          ctx.r5.u64 = effect_index > previous_count;
+-          REX_CALL_INDIRECT_FUNC(ctx.r10.u32);
+-          status = ctx.r3.u64;
+-          if (uint32_t(status) == 0) {
+-            ctx.r6.u64 = kSamples;
+-            ctx.r5.u64 = effect;
+-            ctx.r4.u64 = voice;
+-            ctx.r3.u64 = mixer_arg;
+-            sub_89885D30(ctx, base);
+-            status = ctx.r3.u64;
+-            if (uint32_t(status) == 0) {
+-              break;
+-            }
+-          } else if (effect_index == 0) {
+-            StoreF(Guest(base, voice + 60), reset_gain);
+-          }
+-          const uint32_t effect_end = VoiceProfileTick(ctx, base, kEffectProfile, true);
+-          const uint32_t effect_time = REX_LOAD_U32(effect + 4);
+-          REX_STORE_U32(effect + 4, effect_time - effect_start + effect_end);
+-        }
+-        if (uint32_t(status) == 1) {
+-          REX_STORE_U8(voice + 89, REX_LOAD_U8(voice + 88));
+-        }
+-      }
+-
+-      const uint32_t voice_end = VoiceProfileTick(ctx, base, kVoiceProfile, true);
+-      const uint32_t elapsed = REX_LOAD_U32(voice + 76) - voice_start + voice_end;
+-      const float prev_a = LoadF(Guest(base, voice + 4));
+-      const uint32_t history_index = REX_LOAD_U32(voice + 12);
+-      const float prev_b = LoadF(Guest(base, voice + 8));
+-      ctx.r9.s64 = static_cast<int32_t>(elapsed);
+-      ctx.r10.u64 = (history_index + 1) * 4;
+-      REX_STORE_U32(voice + 76, elapsed);
+-      REX_STORE_U64(sp + 80, ctx.r9.u64);
+-      const float ticks = float(ctx.r9.s64);
+-      ctx.f13.f64 = double(ticks);
+-      const float average = RecompiledMath::Mul(
+-          RecompiledMath::Add(RecompiledMath::Add(prev_b, prev_a), ticks), time_scale);
+-      StoreF(Guest(base, voice), average);
+-      StoreF(Guest(base, voice + ctx.r10.u32), ticks);
+-      REX_STORE_U32(voice + 12, REX_LOAD_U32(voice + 12) == 0);
+-    }
+-  }
+-
+-  const uint32_t block_end = VoiceProfileTick(ctx, base, kBlockProfile, true);
+-  ctx.r3.u64 = status;
+-  REX_STORE_U32(mixer + kBlockTime, block_end - block_start);
+-  ctx.r10.u64 = REX_LOAD_U32(block + 12);
+-  REX_STORE_U32(ctx.r10.u32, block_end - block_start);
+-  ctx.r1.s64 += 240;
+-}
+-
+-}  // namespace
+-
+-REX_HOOK_RAW(sub_898A6798) {
+-  if (REXCVAR_GET(mw12_native_voice_block) && !UseRecompiled()) {
+-    MixVoiceBlock(ctx, base);
+-  } else {
+-    __imp__sub_898A6798(ctx, base);
+-  }
+-}
+-
+-REX_HOOK_RAW(sub_8987E3B8) {
++}
++REX_HOOK_RAW(sub_898989E0) {
+   if (UseRecompiled() || LoadU32(Guest(base, ctx.r3.u32) + 40) > 64) {
+-    __imp__sub_8987E3B8(ctx, base);
++    __imp__sub_898989E0(ctx, base);
+     return;
+   }
+   if (Verify()) {
+@@ -777,35 +616,9 @@
+   ctx.fpscr.disableFlushMode();
+   Iir4<SingleMath>(base, ctx.r3.u32, ctx.r4.u32, LoadF(base + kBiquadConstant));
+ }
+-
+-REX_HOOK_RAW(sub_8987F1F0) {
+-  if (Verify()) {
+-    VerifyRamp(ctx, base);
+-    return;
+-  }
+-  if (UseRecompiled() || !RampShapeOk(ctx)) {
+-    __imp__sub_8987F1F0(ctx, base);
+-    return;
+-  }
+-  RampTo(Guest(base, ctx.r3.u32), Guest(base, ctx.r4.u32), ctx.r7.u32 & ~3u, ctx, base);
+-}
+-
+-REX_HOOK_RAW(sub_89878860) {
+-  const uint32_t count = uint32_t(std::max(int32_t(ctx.r9.u32), 0)) + uint32_t(std::max(int32_t(ctx.r10.u32), 0));
+-  if (Verify()) {
+-    VerifyPcm16(ctx, base);
+-    return;
+-  }
+-  if (UseRecompiled() || ctx.r8.u32 != 1 || count >= (1u << 16)) {
+-    __imp__sub_89878860(ctx, base);
+-    return;
+-  }
+-  Pcm16MonoCall(ctx, base, Guest(base, ctx.r4.u32));
+-}
+-
+-REX_HOOK_RAW(sub_8987F0C0) {
++REX_HOOK_RAW(sub_898996E8) {
+   if (UseRecompiled() || ctx.r6.u32 > (1u << 20)) {
+-    __imp__sub_8987F0C0(ctx, base);
++    __imp__sub_898996E8(ctx, base);
+     return;
+   }
+   if (Verify()) {
+@@ -814,23 +627,10 @@
+   }
+   Scale(Guest(base, ctx.r3.u32), Guest(base, ctx.r4.u32), ctx.r6.u32, float(ctx.f1.f64));
+ }
+-
+-REX_HOOK_RAW(sub_89885DF0) {
+-  if (UseRecompiled() || ctx.r6.u32 > (1u << 20)) {
+-    __imp__sub_89885DF0(ctx, base);
+-    return;
+-  }
+-  if (Verify()) {
+-    VerifyMixAdd(ctx, base);
+-    return;
+-  }
+-  MixAdd(Guest(base, ctx.r3.u32), Guest(base, ctx.r4.u32), ctx.r6.u32, float(ctx.f1.f64));
+-}
+-
+-REX_HOOK_RAW(sub_89884F90) {
++REX_HOOK_RAW(sub_8989F5B8) {
+   const uint32_t count = ctx.r7.u32;
+   if ((count & 7) != 0 || count == 0 || UseRecompiled()) {
+-    __imp__sub_89884F90(ctx, base);  // the generic version (sub_89884EF0) for other counts
++    __imp__sub_8989F5B8(ctx, base);  // the generic version (sub_89884EF0) for other counts
+     return;
+   }
+   if (Verify()) {
+@@ -842,18 +642,3 @@
+   Biquad8<SingleMath>(Guest(base, ctx.r3.u32), Guest(base, ctx.r4.u32), Guest(base, ctx.r5.u32), Guest(base, ctx.r6.u32), count,
+                       LoadF(base + kBiquadConstant));
+ }
+-
+-REX_HOOK_RAW(sub_89885A30) {
+-  const uint32_t count = ctx.r3.u32, src = ctx.r4.u32, dst = ctx.r5.u32;
+-  // Large counts take the guest's masked main-loop path; overlap of source and output is not expected.
+-  const bool overlap = dst < src + (count + 2) * 4 && src < dst + count * 4;
+-  if (UseRecompiled() || count == 0 || count >= 32768 || overlap) {
+-    __imp__sub_89885A30(ctx, base);
+-    return;
+-  }
+-  if (Verify()) {
+-    VerifyResample(ctx, base);
+-    return;
+-  }
+-  Resample(base, count, src, Guest(base, dst), Guest(base, ctx.r6.u32), Guest(base, ctx.r7.u32), ctx.r8.u32);
+-}

@@ -1,0 +1,59 @@
+--- a/app/src/render/shader_library.cpp
++++ b/app/src/render/shader_library.cpp
+@@ -1,3 +1,9 @@
++#include <zlib.h>
++#include <rex/cvar.h>
++REXCVAR_DEFINE_BOOL(mw12_dlc_dsp, true, "MW12", "Use native IIR, biquad and scale in DLC modules");
++extern "C" bool mw12_dlc_dsp_enabled() {return REXCVAR_GET(mw12_dlc_dsp);}
++
++extern "C" const char* mw12_romfs_library();
+ // MW12 renderer: the offline shader library (see shader_library.h).
+ 
+ #include "shader_library.h"
+@@ -149,13 +155,33 @@
+ 
+ }  // namespace
+ 
+-bool ShaderLibrary::Load(const std::filesystem::path& path) {
++bool ShaderLibrary::Load(const std::filesystem::path&) {
++  const char* selected = mw12_romfs_library();
++  if (!selected) {
++    REXLOG_ERROR("[mw12-z4] Cannot mount embedded RomFS");
++    return false;
++  }
++  const std::filesystem::path path(selected);
++  REXLOG_WARN("[mw12-z4] shaders {}", selected);
+   std::vector<uint8_t> data;
+   if (FILE* f = std::fopen(path.string().c_str(), "rb")) {
+-    std::fseek(f, 0, SEEK_END);
+-    data.resize(size_t(std::ftell(f)));
+-    std::fseek(f, 0, SEEK_SET);
+-    const bool ok = std::fread(data.data(), 1, data.size(), f) == data.size();
++    data.resize(28042400);
++    z_stream stream{};
++    stream.next_out = data.data();
++    stream.avail_out = data.size();
++    int status = inflateInit(&stream);
++    if (status == Z_OK) {
++      std::vector<uint8_t> chunk(65536);
++      while (status == Z_OK) {
++        stream.avail_in = std::fread(chunk.data(), 1, chunk.size(), f);
++        if (!stream.avail_in) break;
++        stream.next_in = chunk.data();
++        status = inflate(&stream, Z_NO_FLUSH);
++        if (stream.avail_in && status == Z_OK) break;
++      }
++      inflateEnd(&stream);
++    }
++    const bool ok = status == Z_STREAM_END && stream.total_out == data.size();
+     std::fclose(f);
+     if (!ok) {
+       data.clear();
+@@ -177,6 +203,7 @@
+   uint32_t memexport_count = 0, internal_count = 0, relative_count = 0;
+   uint64_t extent_sum = 0;
+   for (uint32_t i = 0; i < count; ++i) {
++
+     Shader& shader = shaders_[i];
+     uint32_t code_dwords = 0, fetch_count = 0, spirv_bytes = 0, window = 0xFFFFFFFF;
+     if (!Read(data, at, shader.type) || !Read(data, at, shader.resource_id) ||
