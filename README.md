@@ -53,7 +53,9 @@ Keep your game files and saves. No ISO is required for updates. The old external
 
 ### Optional DLC
 
-Copy your own extracted packages under `switch/mw12/user/0000000000000000/45410961/00000002/`. Keep the complete contents of each package, with `HAWAII.XEX.DLL` directly inside its ID folder.
+In the web or offline installer, select the ISO and optionally one or both Xbox 360 LIVE files, then choose **Create SD ZIP** or **Write directly to SD card**. Keep the original filenames shown below. The installer extracts DLC and creates its content headers locally. Leave the DLC field empty for the base game.
+
+For manual setup, extract the LIVE files with [import_mw12_dlc.py](https://github.com/keikaruu/mw12-nx/blob/main/tools/import_mw12_dlc.py) into a new staging folder and merge its `switch` directory onto the SD card. Extracted packages go under `switch/mw12/user/0000000000000000/45410961/00000002/`. Keep the complete contents of each package, with `HAWAII.XEX.DLL` directly inside its ID folder.
 
 - Ultimate Speed — `4744C709F64182E37E509112D209582540C3920B45`
 - Multiplayer Update 2 — `47EAB624A5D2D6D8415E0A639EE349608C05C5A945`
@@ -66,7 +68,7 @@ Experimental Switch builds. Archives and executable mappings were checked locall
 
 If something goes wrong, copy `switch/mw12/logs/rex/mw12.log` before restarting. Review it before sharing and include the build, installed DLC and steps to reproduce in your [issue](https://github.com/keikaruu/mw12-nx/issues). A hard freeze may leave no crash entry.
 
-The repository's game source and manual build guide still reflect 0.2.0. The automatically generated source archives do not reproduce the 0.2.5 binaries.
+**Source** - [0.2.5 source snapshot](https://github.com/keikaruu/mw12-nx/releases/download/v0.2.5/mw12-nx-source-0.2.5.zip) and [build notes](https://github.com/keikaruu/mw12-nx/tree/main/tools/switch/025). Use the named archive. GitHub's automatic archives follow the original release tag, which predates the source update. The build scripts require local intermediate files and have not been tested from a clean checkout.
 
 ---
 
