@@ -42,7 +42,7 @@ jobs:
               (out/(key+'.bin')).write_bytes(payload)
               return ''
           page = re.sub(r'<script id="asset-([\w-]+)" type="application/octet-stream">([^<]+)</script>', split, page)
-          assert {'nro','dxc-wasm','toml'} <= hashes.keys()
+          assert {'nro','toml'} <= hashes.keys()
           def change(old, new):
               global page
               assert page.count(old)==1, old
@@ -51,7 +51,7 @@ jobs:
           change('function assetBytes(name) {', '''
           const bundled = new Map();
           async function loadTools(){
-            report('Loading installer files and shader compiler… Your ISO stays on this device.');
+            report('Loading installer files… Your ISO stays on this device.');
             await Promise.all(Object.entries('''+json.dumps(hashes)+''').map(async ([name,key])=>{
               if(bundled.has(name)) return;
               const response=await fetch('./'+key+'.bin');
